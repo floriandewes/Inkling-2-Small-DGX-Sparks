@@ -163,7 +163,7 @@ ENV_ARGS=()
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY || "$name" == TF_INKLING2_RANK || "$name" == TF_INKLING2_WORLD ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=' || true)
+done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_PARK|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --cap-add IPC_LOCK

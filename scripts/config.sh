@@ -290,3 +290,11 @@ prepared_state() {
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
   echo "model=$MODEL_DIR tp=$TP workers=$(active_workers) nfs=$WORKER_WEIGHTS image=$label patches=$(image_hash)"
 }
+
+# Rank park reaches both containers. Empty stays empty; .env sets the values.
+export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+export TF_PARK_HOLDER="${TF_PARK_HOLDER:-inkling}"
+export TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
+export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
