@@ -171,8 +171,21 @@ index 9f55dc1..1e620b5 100644
  fn idRecord(id: *const [id_len]u8, part: usize) Record {
      var r: Record = .{ .kind = id_kind, .rank = @intCast(my_rank) };
      const at = part * id_part;
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 979f802..d40fddd 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -526,7 +526,7 @@ pub const Drafter = struct {
+         };
+         errdefer x.deinit();
+         if (split) |sp| if (!try agree(sp, e, true)) return error.DSparkPeerFailed;
+-        try x.timeBlock(io);
++        if (e.heavy) try x.timeBlock(io) else std.log.info("rank park: drafter timing waits until the weights load", .{});
+         return x;
+     }
+ 
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
-index 3965828..5701f4f 100644
+index 3965828..847a632 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
 @@ -109,6 +109,14 @@ pub const Engine = struct {
@@ -396,7 +409,17 @@ index 3965828..5701f4f 100644
      }
  
      /// Rows [row, row + n) of the last call's taps (`src`) as the slot's own rows at positions [at, at + n).
-@@ -801,6 +900,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
+@@ -728,7 +827,8 @@ pub const Engine = struct {
+ 
+     /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
+     pub fn stateBytes(e: *const Engine) u64 {
+-        return kept.bytes(&e.c, &e.st.?, e.convBytes());
++        const st = e.st orelse return 0;
++        return kept.bytes(&e.c, st, e.convBytes());
+     }
+ 
+     /// The bound slot's state at its length kept under `id` (every rank keeps the same id).
+@@ -801,6 +901,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
      return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
  }
  
@@ -579,10 +602,10 @@ index 185843c..e85a1fa 100644
  pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
      const book: ?exl3.Codebook = blk: {
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
-index 5289647..73036b6 100644
+index 5289647..52c293e 100644
 --- a/zig/src/native/cuda.zig
 +++ b/zig/src/native/cuda.zig
-@@ -348,7 +348,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+@@ -348,15 +348,19 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
      };
      var served = try drafted.wrap(F, a, gpa, io, loaded, o, problem) orelse return null;
      defer if (!opened) served.close(gpa);
@@ -591,8 +614,21 @@ index 5289647..73036b6 100644
 +    if (parkBoot()) model += parkWeightBytes();
      const after = try family_memory.poolCached(a, io, &g.ctx, weights, problem) orelse return null;
      family_memory.noteParked(after, "the CUDA memory budget");
++    // room() does not subtract model: resident weights are already out of MemAvailable. A parked boot
++    // has not loaded them, so the page plan leaves TF_PARK_WEIGHT_GIB free or the first completion OOMs.
++    const open_room = after.room(model) -| if (parkBoot()) parkWeightBytes() else 0;
      const L = @TypeOf(loaded); // a family's Loaded may leave out a learner and a lone driver
-@@ -592,3 +593,15 @@ test {
+     const learn_bytes: usize = if (@hasField(L, "learn_bytes")) loaded.learn_bytes else 0;
+-    const host_cache = try kv_pages.placeHost(F, a, loaded, o, after.room(model), @intCast(window), served.stream_bytes, problem) orelse return null;
++    const host_cache = try kv_pages.placeHost(F, a, loaded, o, open_room, @intCast(window), served.stream_bytes, problem) orelse return null;
+     // The old floor sizes staging only; the final cache follows stream admission.
+     const staging_budget = if (host_cache and @hasDecl(F, "snap_save")) budget.hostCacheBytes(a, io, o.prompt_cache_gib orelse 8, std.math.maxInt(u64), 0, false) else 0;
+-    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, after.room(model), staging_budget, problem) orelse return null, problem) orelse return null;
++    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, open_room, staging_budget, problem) orelse return null, problem) orelse return null;
+     var low: []const u8 = ""; // names the rank whose room bounds the streams, when it is not this one
+     if (@hasField(@TypeOf(loaded), "peer_room")) if (loaded.peer_room) |pr| if (pr.bytes < room) {
+         room = pr.bytes;
+@@ -592,3 +596,15 @@ test {
      _ = @import("copy_drafts_cuda_test.zig");
      _ = cuda_families;
  }
