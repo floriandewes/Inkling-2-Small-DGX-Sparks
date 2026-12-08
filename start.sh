@@ -149,6 +149,9 @@ tp4_probe_workers
 tp4_detect_links
 tp4_prepare_worker_weights
 
+# shellcheck source=scripts/park-peers.sh
+source ./scripts/park-peers.sh
+park_peers
 need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$(arg_value --context)")}
 avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
 if (( avail_gb >= need_gib )); then

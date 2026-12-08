@@ -126,7 +126,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-inkling2-small-tf}"
 
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-8888}"
+PORT="${PORT:-8889}"
 CONTEXT="${CONTEXT:-524288}"
 # Default streams: 4 concurrent streams sharing a 1M-token paged global int4 KV pool (patch 0065).
 PARALLEL="${PARALLEL:-4}"
