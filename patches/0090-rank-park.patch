@@ -185,7 +185,7 @@ index 979f802..d40fddd 100644
      }
  
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
-index 3965828..b3ea530 100644
+index 3965828..a1df371 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
 @@ -109,6 +109,14 @@ pub const Engine = struct {
@@ -203,7 +203,7 @@ index 3965828..b3ea530 100644
  
      pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
          const e = try gpa.create(Engine);
-@@ -116,12 +124,41 @@ pub const Engine = struct {
+@@ -116,12 +124,44 @@ pub const Engine = struct {
          const c = try cfg.Config.read(gpa, io, dir);
          var stream = try cuda.Stream.init(d, false);
          errdefer stream.deinit();
@@ -222,6 +222,8 @@ index 3965828..b3ea530 100644
 +            e.shape_p = .{ .rows = prompt_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = 1, .kv8 = o.kv8, .kv4 = o.kv4 };
 +            e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = prompt_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
 +            e.hist = .{ .base = 0, .rows = shared_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
++            e.graphs = .init(gpa, e.gengine.engine(), .{});
++            e.graphs.name = "inkling2 decode";
 +            std.log.info("rank park: rank {d} booted parked; weights stay on disk until a completion", .{rank});
 +            return e;
 +        }
@@ -231,6 +233,7 @@ index 3965828..b3ea530 100644
 +
 +    /// Load the weights and the buffers a rank needs to answer. A parked rank calls this again.
 +    pub fn materialize(e: *Engine) !void {
++        const was_shell = e.shell;
 +        if (e.shell) e.shell = false;
 +        const gpa = e.gpa;
 +        const d = e.d;
@@ -247,7 +250,7 @@ index 3965828..b3ea530 100644
          errdefer e.w.deinit();
          const lp = e.m.launches;
          const mib = 1 << 20;
-@@ -161,7 +198,7 @@ pub const Engine = struct {
+@@ -161,7 +201,7 @@ pub const Engine = struct {
          e.hist_buf = try cuda.DeviceBuffer.alloc(d, @as(usize, c.layers) * e.hist.layerBytes());
          errdefer e.hist_buf.free();
          e.hist.base = e.hist_buf.ptr;
@@ -256,7 +259,7 @@ index 3965828..b3ea530 100644
              e.m.moe_modelopt = try modelopt.Kernels.load(d, if (o.sms > 0) o.sms else 48);
              if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_TC", false)) {
                  if (e.m.moe_modelopt.?.loadTc(d)) {
-@@ -178,23 +215,23 @@ pub const Engine = struct {
+@@ -178,23 +218,23 @@ pub const Engine = struct {
                  std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
              }
              if (e.w.head_fp8) std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
@@ -284,7 +287,12 @@ index 3965828..b3ea530 100644
          errdefer if (e.tower) |t| t.deinit();
          e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(shared_rows));
          errdefer e.picks.free();
-@@ -210,35 +247,91 @@ pub const Engine = struct {
+@@ -206,39 +246,96 @@ pub const Engine = struct {
+         errdefer gpa.free(e.spans);
+         const u = e.w.units();
+         for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.ofUnits(&e.c, e.w.padded_vocab, u[0], u[1], q, world)).vocab;
++        if (was_shell) e.graphs.deinit();
+         e.graphs = .init(gpa, e.gengine.engine(), .{});
          errdefer e.graphs.deinit();
          e.graphs.name = "inkling2 decode";
          try e.stream.synchronize();
@@ -382,7 +390,7 @@ index 3965828..b3ea530 100644
          const gpa = e.gpa;
          gpa.destroy(e);
      }
-@@ -273,6 +366,10 @@ pub const Engine = struct {
+@@ -273,6 +370,10 @@ pub const Engine = struct {
  
      /// Every slot's caches for `slots` streams, made once (the host's admission decides how many).
      pub fn reserve(e: *Engine, slots: usize) !void {
@@ -393,7 +401,7 @@ index 3965828..b3ea530 100644
          if (e.st != null) return if (e.seqs.len == slots) {} else error.Inkling2Reserved;
          e.st = try fw.State.init(e.gpa, e.d, &e.c, e.shape_d, slots);
          errdefer {
-@@ -284,6 +381,7 @@ pub const Engine = struct {
+@@ -284,6 +385,7 @@ pub const Engine = struct {
          @memset(e.seqs, .{});
          e.prompt_logits = try cuda.DeviceBuffer.alloc(e.d, slots * e.w.share.vocab.len() * 4);
          try e.makeRollback(slots);
@@ -401,7 +409,7 @@ index 3965828..b3ea530 100644
      }
  
      /// Every (layer, site)'s rewind entry, each slot's backup, and the slots' cut and held records.
-@@ -325,6 +423,7 @@ pub const Engine = struct {
+@@ -325,6 +427,7 @@ pub const Engine = struct {
          e.tap_form = .{ .buf = 0, .prenorm48 = try env.read(bool, "TF_INKLING2_TAP48_PRENORM", false), .shift = try env.read(bool, "TF_INKLING2_TAP_SHIFT", false) };
          std.log.info("inkling2: DSpark taps: layers 5..41 {s}, tap 48 {s}", .{ if (e.tap_form.shift) "outputs" else "inputs", if (e.tap_form.prenorm48) "before the final norm" else "the final normed row" });
          e.taps_on = true;
@@ -409,7 +417,7 @@ index 3965828..b3ea530 100644
      }
  
      /// Rows [row, row + n) of the last call's taps (`src`) as the slot's own rows at positions [at, at + n).
-@@ -728,6 +827,7 @@ pub const Engine = struct {
+@@ -728,6 +831,7 @@ pub const Engine = struct {
  
      /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
      pub fn stateBytes(e: *const Engine) u64 {
@@ -417,7 +425,7 @@ index 3965828..b3ea530 100644
          return kept.bytes(&e.c, &e.st.?, e.convBytes());
      }
  
-@@ -801,6 +901,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
+@@ -801,6 +905,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
      return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
  }
  
