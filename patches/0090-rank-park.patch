@@ -185,7 +185,7 @@ index 979f802..d40fddd 100644
      }
  
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
-index 3965828..847a632 100644
+index 3965828..b3ea530 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
 @@ -109,6 +109,14 @@ pub const Engine = struct {
@@ -409,16 +409,14 @@ index 3965828..847a632 100644
      }
  
      /// Rows [row, row + n) of the last call's taps (`src`) as the slot's own rows at positions [at, at + n).
-@@ -728,7 +827,8 @@ pub const Engine = struct {
+@@ -728,6 +827,7 @@ pub const Engine = struct {
  
      /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
      pub fn stateBytes(e: *const Engine) u64 {
--        return kept.bytes(&e.c, &e.st.?, e.convBytes());
-+        const st = e.st orelse return 0;
-+        return kept.bytes(&e.c, st, e.convBytes());
++        if (e.st == null) return 0;
+         return kept.bytes(&e.c, &e.st.?, e.convBytes());
      }
  
-     /// The bound slot's state at its length kept under `id` (every rank keeps the same id).
 @@ -801,6 +901,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
      return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
  }
