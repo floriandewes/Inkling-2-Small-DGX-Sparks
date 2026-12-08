@@ -172,10 +172,10 @@ index 9f55dc1..1e620b5 100644
      var r: Record = .{ .kind = id_kind, .rank = @intCast(my_rank) };
      const at = part * id_part;
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
-index 3965828..28fd13a 100644
+index 3965828..5701f4f 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
-@@ -109,6 +109,13 @@ pub const Engine = struct {
+@@ -109,6 +109,14 @@ pub const Engine = struct {
      pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
      tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
      batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
@@ -184,12 +184,13 @@ index 3965828..28fd13a 100644
 +    mesh_world: usize = 1,
 +    park_opts: Options = .{ .capacity = 1 },
 +    heavy: bool = false, // false once shed() has freed the weights; the stream, modules and NCCL comm stay
++    shell: bool = false, // boot parked: w holds the share only, and materialize loads the tensors on the first completion
 +    slots: usize = 0, // streams reserve() built; an unpark builds them again
 +    taps_wanted: bool = false, // prepareTaps had run; an unpark turns the taps back on
  
      pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
          const e = try gpa.create(Engine);
-@@ -116,12 +123,27 @@ pub const Engine = struct {
+@@ -116,12 +124,41 @@ pub const Engine = struct {
          const c = try cfg.Config.read(gpa, io, dir);
          var stream = try cuda.Stream.init(d, false);
          errdefer stream.deinit();
@@ -198,12 +199,26 @@ index 3965828..28fd13a 100644
 +        errdefer gpa.free(checkpoint);
 +        e.* = .{ .gpa = gpa, .io = io, .d = d, .c = c, .m = try fw.Modules.load(d), .stream = stream, .w = undefined, .shape_p = undefined, .shape_d = undefined, .bp = undefined, .bd = undefined, .capacity = o.capacity, .picks = undefined, .picks_host = &.{}, .smp = undefined, .spans = &.{}, .graphs = undefined, .gengine = .{ .d = d }, .states = .{ .gpa = gpa }, .dir = checkpoint, .mesh_rank = rank, .mesh_world = world, .park_opts = o };
          errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
++        const flag = std.c.getenv("TF_PARK_BOOT") orelse "";
++        if (std.mem.eql(u8, std.mem.span(flag), "1")) {
++            e.w = try weights.shareOf(gpa, io, d, dir, c, rank, world);
++            e.shell = true;
++            e.heavy = false;
++            const heads = e.w.share.heads.len();
++            const kv = e.w.share.kv.len();
++            e.shape_p = .{ .rows = prompt_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = 1, .kv8 = o.kv8, .kv4 = o.kv4 };
++            e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = prompt_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
++            e.hist = .{ .base = 0, .rows = shared_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
++            std.log.info("rank park: rank {d} booted parked; weights stay on disk until a completion", .{rank});
++            return e;
++        }
 +        try e.materialize();
 +        return e;
 +    }
 +
 +    /// Load the weights and the buffers a rank needs to answer. A parked rank calls this again.
 +    pub fn materialize(e: *Engine) !void {
++        if (e.shell) e.shell = false;
 +        const gpa = e.gpa;
 +        const d = e.d;
 +        const stream = e.stream;
@@ -219,7 +234,7 @@ index 3965828..28fd13a 100644
          errdefer e.w.deinit();
          const lp = e.m.launches;
          const mib = 1 << 20;
-@@ -161,7 +183,7 @@ pub const Engine = struct {
+@@ -161,7 +198,7 @@ pub const Engine = struct {
          e.hist_buf = try cuda.DeviceBuffer.alloc(d, @as(usize, c.layers) * e.hist.layerBytes());
          errdefer e.hist_buf.free();
          e.hist.base = e.hist_buf.ptr;
@@ -228,7 +243,7 @@ index 3965828..28fd13a 100644
              e.m.moe_modelopt = try modelopt.Kernels.load(d, if (o.sms > 0) o.sms else 48);
              if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_TC", false)) {
                  if (e.m.moe_modelopt.?.loadTc(d)) {
-@@ -178,23 +200,23 @@ pub const Engine = struct {
+@@ -178,23 +215,23 @@ pub const Engine = struct {
                  std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
              }
              if (e.w.head_fp8) std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
@@ -256,7 +271,7 @@ index 3965828..28fd13a 100644
          errdefer if (e.tower) |t| t.deinit();
          e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(shared_rows));
          errdefer e.picks.free();
-@@ -210,35 +232,91 @@ pub const Engine = struct {
+@@ -210,35 +247,91 @@ pub const Engine = struct {
          errdefer e.graphs.deinit();
          e.graphs.name = "inkling2 decode";
          try e.stream.synchronize();
@@ -354,7 +369,18 @@ index 3965828..28fd13a 100644
          const gpa = e.gpa;
          gpa.destroy(e);
      }
-@@ -284,6 +362,7 @@ pub const Engine = struct {
+@@ -273,6 +366,10 @@ pub const Engine = struct {
+ 
+     /// Every slot's caches for `slots` streams, made once (the host's admission decides how many).
+     pub fn reserve(e: *Engine, slots: usize) !void {
++        if (!e.heavy) {
++            e.slots = slots;
++            return;
++        }
+         if (e.st != null) return if (e.seqs.len == slots) {} else error.Inkling2Reserved;
+         e.st = try fw.State.init(e.gpa, e.d, &e.c, e.shape_d, slots);
+         errdefer {
+@@ -284,6 +381,7 @@ pub const Engine = struct {
          @memset(e.seqs, .{});
          e.prompt_logits = try cuda.DeviceBuffer.alloc(e.d, slots * e.w.share.vocab.len() * 4);
          try e.makeRollback(slots);
@@ -362,7 +388,7 @@ index 3965828..28fd13a 100644
      }
  
      /// Every (layer, site)'s rewind entry, each slot's backup, and the slots' cut and held records.
-@@ -325,6 +404,7 @@ pub const Engine = struct {
+@@ -325,6 +423,7 @@ pub const Engine = struct {
          e.tap_form = .{ .buf = 0, .prenorm48 = try env.read(bool, "TF_INKLING2_TAP48_PRENORM", false), .shift = try env.read(bool, "TF_INKLING2_TAP_SHIFT", false) };
          std.log.info("inkling2: DSpark taps: layers 5..41 {s}, tap 48 {s}", .{ if (e.tap_form.shift) "outputs" else "inputs", if (e.tap_form.prenorm48) "before the final norm" else "the final normed row" });
          e.taps_on = true;
@@ -370,7 +396,7 @@ index 3965828..28fd13a 100644
      }
  
      /// Rows [row, row + n) of the last call's taps (`src`) as the slot's own rows at positions [at, at + n).
-@@ -801,6 +881,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
+@@ -801,6 +900,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
      return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
  }
  
@@ -505,6 +531,83 @@ index 7605535..f708a5e 100644
      /// Round facts: windows of up to max_rows rows (a drafter's, through lanes' Drafted), no head of its own,
      /// several streams' windows in one shared forward.
      pub fn facts(self: *const Lanes) lanes.Model {
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 1a11924..4fe683f 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -189,6 +189,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     }
+     own.link.?.asleep = cuda.tp_watch.open();
+     own.lanes = .{ .x = .{ .e = own.e, .link = &own.link.? } };
++    if (!own.e.heavy) own.lanes.resident.store(0, .seq_cst);
+     own.dir = try gpa.dupe(u8, dir);
+     if (lim) |l| own.offer = try pictures.Offer.init(gpa, io, l);
+     return .{
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 185843c..e85a1fa 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -408,6 +408,30 @@ const Loader = struct {
+     }
+ };
+ 
++/// Shapes for a parked boot: the rank's share and a head tag, no tensor bytes.
++pub fn shareOf(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, c: cfg.Config, rank: usize, world: usize) !Weights {
++    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++    defer gpa.free(path);
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
++    defer gpa.free(bytes);
++    const book: ?exl3.Codebook = if (isModeloptConfig(gpa, bytes)) null else try exl3.admit(gpa, bytes);
++    const is_modelopt = book == null;
++    var ck = try core.Checkpoint.openModel(gpa, io, dir);
++    defer core.checkpoint.cache.close(&ck);
++    const bf16_dense = is_modelopt or ck.has(prefix ++ "layers.0.attn.wq_du.weight");
++    const padded: usize = if (bf16_dense) c.vocab else blk: {
++        const head_svh = try ck.get(prefix ++ "unembed.svh");
++        const p = head_svh.dim(0);
++        if (p < c.vocab or p % 128 != 0) return error.UnexpectedInkling2Tensor;
++        break :blk p;
++    };
++    var out: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = undefined, .is_modelopt = is_modelopt, .bf16_dense = bf16_dense, .padded_vocab = padded };
++    const u = out.units();
++    out.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
++    out.head = .{ .exl3 = undefined };
++    return out;
++}
++
+ /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+     const book: ?exl3.Codebook = blk: {
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 5289647..73036b6 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -348,7 +348,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     };
+     var served = try drafted.wrap(F, a, gpa, io, loaded, o, problem) orelse return null;
+     defer if (!opened) served.close(gpa);
+-    const model = cuda.usage(false).device - held0;
++    var model = cuda.usage(false).device - held0;
++    if (parkBoot()) model += parkWeightBytes();
+     const after = try family_memory.poolCached(a, io, &g.ctx, weights, problem) orelse return null;
+     family_memory.noteParked(after, "the CUDA memory budget");
+     const L = @TypeOf(loaded); // a family's Loaded may leave out a learner and a lone driver
+@@ -592,3 +593,15 @@ test {
+     _ = @import("copy_drafts_cuda_test.zig");
+     _ = cuda_families;
+ }
++
++fn parkBoot() bool {
++    const v = std.c.getenv("TF_PARK_BOOT") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++fn parkWeightBytes() u64 {
++    const v = std.c.getenv("TF_PARK_WEIGHT_GIB") orelse return 0;
++    const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch return 0;
++    if (g <= 0) return 0;
++    return @intFromFloat(g * (1 << 30));
++}
 diff --git a/zig/src/native/cuda_bound.zig b/zig/src/native/cuda_bound.zig
 index e258af8..e793501 100644
 --- a/zig/src/native/cuda_bound.zig
@@ -530,10 +633,10 @@ index e258af8..e793501 100644
  
 diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
 new file mode 100644
-index 0000000..aa2fe5d
+index 0000000..802a3aa
 --- /dev/null
 +++ b/zig/src/server/rank_park.zig
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,359 @@
 +//! Token-protected park API. A request for this model asks peers to free the nodes it needs, then reloads only the missing ranks.
 +const std = @import("std");
 +const api = @import("engine_api");
@@ -558,7 +661,16 @@ index 0000000..aa2fe5d
 +pub const Guard = struct { held: bool = false };
 +
 +pub fn prepare(srv: *Server) !Guard {
-+    if (!enabled()) return .{};
++    if (!enabled()) {
++        if (!autoLoad() or !std.mem.eql(u8, env("TF_PARK_BOOT"), "1")) return .{};
++        const host = hostOf(srv);
++        const need = neededMask() catch return .{};
++        const miss = policy.missing(host.residentBits(), need);
++        if (miss == 0) return .{};
++        if (srv.generating.load(.seq_cst) != 0) return error.Busy;
++        try host.runPark(miss, true);
++        return .{};
++    }
 +    if (srv.generating.load(.seq_cst) != 0) return error.Busy;
 +    const name = holderName();
 +    try lockAcquire(name);
