@@ -20,6 +20,9 @@ source ./scripts/tp4.sh
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 # EXL3 boots are slow (222,602 per-expert tensors sliced on the host; the 4bpw quant took 38-80 min), so 90 min.
 if [[ "$QUANT_KIND" == NVFP4 ]]; then WAIT_TIMEOUT="${WAIT_TIMEOUT:-3600}"; else WAIT_TIMEOUT="${WAIT_TIMEOUT:-5400}"; fi
+# A parked boot is listening before this. The smoke completion loads the weights,
+# about twenty minutes the first time, so the curl stays up until that reply.
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-2700}"
 MODE=start
 case "${1:-}" in
   restart) MODE=restart; shift ;;
@@ -272,7 +275,7 @@ log "Cluster ready after ${LOADED_S}s"
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
 body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+if smoke=$(curl -s --max-time "$SMOKE_TIMEOUT" "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
