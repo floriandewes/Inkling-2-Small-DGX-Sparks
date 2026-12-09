@@ -1,0 +1,25 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -541,7 +541,9 @@
+         var at = start;
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+-            n = @min(end - at, most);
++            // A 16-row prompt call completes tokens 0..2988 and then illegal-addresses (the sync at
++            // token 2989). One row is the call a short prompt already finishes on, including its last row.
++            n = if (at >= 2048) 1 else @min(end - at, most);
+             const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+             var g = f;
+             g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
+@@ -554,6 +556,10 @@
+             };
+             e.stream.synchronize() catch |err| {
+                 std.log.err("prefill sync at token {d} rows {d} failed", .{ at, n });
++                if (st.pool_pages > 0 and st.max_pages >= 4) {
++                    const row = st.page_table_host[e.slot * st.max_pages ..];
++                    std.log.err("prefill pages slot {d} sliding-ring {d} global-ring {d} p0 {d} p1 {d} p2 {d} p3 {d}", .{ e.slot, st.ring[0], st.ring[1], row[0], row[1], row[2], row[3] });
++                }
+                 return err;
+             };
+         }
