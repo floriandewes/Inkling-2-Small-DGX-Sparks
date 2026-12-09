@@ -1,0 +1,64 @@
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -94,7 +94,10 @@
+         while (r < rows) : (r += tile) {
+             const m = @min(tile, rows - r);
+             const lin = try p.plan(m, w.n, w.k, dt);
+-            try lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle);
++            lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle) catch |err| {
++                std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
++                return err;
++            };
+         }
+     }
+ };
+@@ -1408,9 +1411,6 @@
+             try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+-            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+-                try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
+-                try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             } else {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1126,17 +1126,25 @@
+         return calib_table[calib_table.len - 1][1];
+     }
+ 
+-    /// out [rows][w.n] = in [rows][w.k] . w^T: e4m3 rows on tensor cores for a hold's (bf16 out), cuBLASLt for
+-    /// absorbed prompt rows, else row dots.
++    /// out [rows][w.n] = in [rows][w.k] . w^T. Quantized weights stay on the tensor-core kernel, in strips of
++    /// `max_rows`: a prompt absorb is taller than that, and cuBLASLt then returns CUBLAS_STATUS_INTERNAL_ERROR.
+     fn matmul(x: *Drafter, in: u64, rows: usize, w: Linear, out: u64, out_bf16: bool) !void {
+-        if (w.codes != 0 and rows <= max_rows and out_bf16) {
+-            var a: cuda.Args = .{};
+-            a.add(in);
+-            a.add(@as(i32, @intCast(w.k)));
+-            for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
+-            for ([_]usize{ w.n, rows, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
+-            if (w.q4) return go(x.k.q4_tc[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
+-            return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++        if (w.codes != 0 and out_bf16) {
++            var r: usize = 0;
++            while (r < rows) : (r += max_rows) {
++                const m = @min(max_rows, rows - r);
++                var a: cuda.Args = .{};
++                a.add(in + r * w.k * 2);
++                a.add(@as(i32, @intCast(w.k)));
++                for ([_]u64{ w.codes, w.scale, out + r * w.n * 2 }) |v| a.add(v);
++                for ([_]usize{ w.n, m, w.n, w.k }) |v| a.add(@as(i32, @intCast(v)));
++                if (w.q4) {
++                    try go(x.k.q4_tc[@intFromBool(m > 16)], x.s, .{ .x = @intCast((w.n + 15) / 16) }, 256, &a);
++                } else {
++                    try go(x.k.mm8[@intFromBool(m > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
++                }
++            }
++            return;
+         }
+         if (w.ptr == 0) return error.DSparkNoBf16Weight;
+         if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
