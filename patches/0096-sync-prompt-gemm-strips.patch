@@ -1,0 +1,42 @@
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -98,6 +98,12 @@
+                 std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
+                 return err;
+             };
++            // The next strip reuses this workspace. Queuing it before the GPU finishes the
++            // last one is what returns CUBLAS_STATUS_INTERNAL_ERROR on the second 16 rows.
++            s.synchronize() catch |err| {
++                std.log.err("prompt GEMM sync m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
++                return err;
++            };
+         }
+     }
+ };
+@@ -1121,7 +1127,7 @@
+                 try de.decode(s, ew, x, .bf16, rows, y, dt);
+             },
+             .bf16 => |bw| {
+-                if (rows >= 16 and rows < 32 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
++                if (rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
+                 if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
+                     // a decode call's rows in launches of at most 16: each row's sums are the same at any count
+                     const ob: usize = if (dt == .bf16) 2 else 4;
+@@ -1136,12 +1142,11 @@
+             },
+             .q8 => |q| {
+                 if (dt == .f16) return error.Inkling2Fp8Rows;
+-                // One 16-row strip is the shape a short prompt completes. The next strip of a tall
+-                // prompt (m=16, n=3072, k=4608) returns CUBLAS_STATUS_INTERNAL_ERROR and the context is lost.
+-                if (ex != 0 and rows >= 16 and rows < 32 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
+-                // 32-row tensor-core launches fault a tall prompt. Strips of 16 stay on the decode kernel.
++                // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
++                if (ex != 0 and rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
++                // decode rows and short calls: 8-bit rows in launches of at most 32 (q8_tc) or 16 (scalar)
+                 const ob: usize = if (dt == .bf16) 2 else 4;
+-                const chunk_max: usize = if (f.m.ops.q8_tc and (f.decode or rows < 32)) ops.q8_tc_rows_max else ops.fp8_rows_max;
++                const chunk_max: usize = if (f.m.ops.q8_tc) ops.q8_tc_rows_max else ops.fp8_rows_max;
+                 var r0: usize = 0;
+                 while (r0 < rows) : (r0 += chunk_max) {
+                     const m = @min(chunk_max, rows - r0);
