@@ -1,0 +1,76 @@
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -84,9 +84,18 @@
+     }
+ 
+     pub fn run(p: *Bf16Prompt, s: cuda.Stream, w: weights.Bf16Linear, x: u64, rows: usize, y: u64, out_f32: bool) !void {
++        // A single GEMM at a prompt chunk's full height (2,048 rows) returns
++        // CUBLAS_STATUS_INTERNAL_ERROR on this GPU and the context is then lost.
++        // Strips of 16 rows are the height a short prompt already completes at.
+         const dt: cuda.cublaslt.DataType = if (out_f32) .f32 else .bf16;
+-        const lin = try p.plan(rows, w.n, w.k, dt);
+-        try lin.run(x, w.ptr, y, p.ws.ptr, p.ws.len, s.handle);
++        const yb: usize = if (out_f32) 4 else 2;
++        const tile = 16;
++        var r: usize = 0;
++        while (r < rows) : (r += tile) {
++            const m = @min(tile, rows - r);
++            const lin = try p.plan(m, w.n, w.k, dt);
++            try lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle);
++        }
+     }
+ };
+ 
+@@ -1109,7 +1118,7 @@
+                 try de.decode(s, ew, x, .bf16, rows, y, dt);
+             },
+             .bf16 => |bw| {
+-                if (rows >= 16 and rows < 128 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
++                if (rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, bw, x, rows, y, dt == .f32);
+                 if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
+                     // a decode call's rows in launches of at most 16: each row's sums are the same at any count
+                     const ob: usize = if (dt == .bf16) 2 else 4;
+@@ -1125,7 +1134,7 @@
+             .q8 => |q| {
+                 if (dt == .f16) return error.Inkling2Fp8Rows;
+                 // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
+-                if (ex != 0 and rows >= 16 and rows < 128 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
++                if (ex != 0 and rows >= 16 and !f.decode) if (f.m.bf16_gemm) |*g| return g.run(s, .{ .ptr = ex, .n = q.n, .k = q.k }, x, rows, y, dt == .f32);
+                 // decode rows and short calls: 8-bit rows in launches of at most 32 (q8_tc) or 16 (scalar)
+                 const ob: usize = if (dt == .bf16) 2 else 4;
+                 const chunk_max: usize = if (f.m.ops.q8_tc) ops.q8_tc_rows_max else ops.fp8_rows_max;
+@@ -1238,9 +1247,9 @@
+         const hd: usize = c.head_dim;
+         const kvw = f.shape.kv * hd;
+         // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
+-        // 128 rows and up stay off cuBLASLt: that shape returns CUBLAS_STATUS_INTERNAL_ERROR and the context is lost.
+-        const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and n < 128 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
+-        const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
++        const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
++        // MXFP8 cuBLASLt at a full prompt chunk faults the context. The bf16 plan is tiled to 16 rows.
++        const mxfp8_qg = false;
+         const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
+         if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
+         for (f.w.layers, 0..) |*l, i| {
+@@ -1399,7 +1408,7 @@
+             try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+-            } else if (!f.decode and n >= 32 and n < 128 and k.router_gemm and f.m.bf16_gemm != null) {
++            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+                 try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
+                 try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             } else {
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1139,7 +1139,7 @@
+             return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+         }
+         if (w.ptr == 0) return error.DSparkNoBf16Weight;
+-        if (rows >= 16 and rows < 128) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
++        if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
+         try ops.rowdot(x.ops_k, x.s, in, w.ptr, out, rows, w.n, w.k, out_bf16, false);
+     }
+ 
