@@ -1,0 +1,36 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -534,7 +534,10 @@
+         // a deep call's global layers attend in query stripes; only past even that does a call take fewer rows
+         const heads = e.shape_p.heads;
+         const sp = fw.stride(&e.c, end - 1);
+-        const most = if (fw.stripeRows(&e.c, end - start, heads, sp, e.bp.parts.slots) != null) e.pass_rows else @max(1, e.bp.parts.slots / (heads * sp));
++        // A taller call's K/V GEMM (16 rows by 384 by 4608) illegal-addresses on this GPU
++        // and the context is lost. Sixteen rows is the call a short prompt already completes.
++        var most = if (fw.stripeRows(&e.c, end - start, heads, sp, e.bp.parts.slots) != null) e.pass_rows else @max(1, e.bp.parts.slots / (heads * sp));
++        most = @min(most, 16);
+         var at = start;
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -94,16 +94,7 @@
+         while (r < rows) : (r += tile) {
+             const m = @min(tile, rows - r);
+             const lin = try p.plan(m, w.n, w.k, dt);
+-            lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle) catch |err| {
+-                std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
+-                return err;
+-            };
+-            // The next strip reuses this workspace. Queuing it before the GPU finishes the
+-            // last one is what returns CUBLAS_STATUS_INTERNAL_ERROR on the second 16 rows.
+-            s.synchronize() catch |err| {
+-                std.log.err("prompt GEMM sync m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
+-                return err;
+-            };
++            try lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle);
+         }
+     }
+ };
