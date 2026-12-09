@@ -28,10 +28,10 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
 +    }
 +    const at = one orelse fallback orelse return error.NoAlgorithm;
 +    const note = struct {
-+        var n: u8 = 0;
++        var shown: u8 = 0;
 +    };
-+    if (one != null and fallback != null and one.? != fallback.? and note.n < 4) {
-+        note.n += 1;
++    if (one != null and fallback != null and one.? != fallback.? and note.shown < 4) {
++        note.shown += 1;
 +        std.log.info("cublasLt: a prompt GEMM keeps one K order; the first heuristic splits K", .{});
 +    }
 +    return .{ .algo = found[at].algo, .workspace = found[at].workspace_size };
