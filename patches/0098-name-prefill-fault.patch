@@ -1,0 +1,79 @@
+diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+--- a/zig/src/cuda/cublaslt.zig
++++ b/zig/src/cuda/cublaslt.zig
+@@ -131,7 +131,7 @@
+ /// returns CUBLAS_STATUS_INTERNAL_ERROR, and the fault sticks: the next launch is
+ /// CUDA_ERROR_ILLEGAL_ADDRESS and the context is gone. One K order (split-K of 1, no
+ /// reduction) is the same product and stays inside the workspace we handed it.
+-fn chooseAlgo(lt: *const Library, handle: Handle, desc: MatmulDesc, a: Layout, b: Layout, c: Layout, pref: Preference, workspace_limit: usize) Error!struct { algo: Algo, workspace: usize } {
++fn chooseAlgo(lt: *const Library, handle: Handle, desc: MatmulDesc, a: Layout, b: Layout, c: Layout, pref: Preference, workspace_limit: usize, m: u64, n_dim: u64, k: u64) Error!struct { algo: Algo, workspace: usize } {
+     var found: [32]Heuristic = undefined;
+     var count: c_int = 0;
+     try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(handle, desc, a, b, c, c, pref, @intCast(found.len), &found, &count), "cublasLtMatmulAlgoGetHeuristic");
+@@ -153,7 +153,7 @@
+     };
+     if (one != null and fallback != null and one.? != fallback.? and note.shown < 4) {
+         note.shown += 1;
+-        std.log.info("cublasLt: a prompt GEMM keeps one K order; the first heuristic splits K", .{});
++        std.log.info("cublasLt: prompt GEMM m={d} n={d} k={d} keeps one K order", .{ m, n_dim, k });
+     }
+     return .{ .algo = found[at].algo, .workspace = found[at].workspace_size };
+ }
+@@ -213,7 +213,7 @@
+         errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit);
++        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit, m, n, k);
+         self.algo = chosen.algo;
+         self.workspace_need = chosen.workspace;
+         self.epilogue = .none;
+@@ -249,7 +249,7 @@
+         errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit);
++        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit, m, n, k);
+         self.algo = chosen.algo;
+         self.workspace_need = chosen.workspace;
+         self.epilogue = .none;
+@@ -359,7 +359,7 @@
+         defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        const chosen = try chooseAlgo(lt, handle, g.desc, g.a, g.b, g.c, pref, workspace_limit);
++        const chosen = try chooseAlgo(lt, handle, g.desc, g.a, g.b, g.c, pref, workspace_limit, s.m, s.n, s.k);
+         g.algo = chosen.algo;
+         g.workspace_need = chosen.workspace;
+         return g;
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1147,7 +1147,7 @@
+             return;
+         }
+         if (w.ptr == 0) return error.DSparkNoBf16Weight;
+-        if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
++        // A long absorb's cuBLASLt plan is a shape a short prompt never builds, and that launch drops the context.
+         try ops.rowdot(x.ops_k, x.s, in, w.ptr, out, rows, w.n, w.k, out_bf16, false);
+     }
+ 
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -548,7 +548,14 @@
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+             e.gen += 1;
+-            try g.run(st, &item);
++            g.run(st, &item) catch |err| {
++                std.log.err("prefill call at token {d} rows {d} failed", .{ at, n });
++                return err;
++            };
++            e.stream.synchronize() catch |err| {
++                std.log.err("prefill sync at token {d} rows {d} failed", .{ at, n });
++                return err;
++            };
+         }
+         if (e.taps_on) {
+             e.chunk_slot = e.slot;
