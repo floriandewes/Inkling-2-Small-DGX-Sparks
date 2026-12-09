@@ -1,0 +1,100 @@
+diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+--- a/zig/src/cuda/cublaslt.zig
++++ b/zig/src/cuda/cublaslt.zig
+@@ -126,6 +126,48 @@
+ };
+ 
+ /// One row-major product D[m,n] = X[m,k] . W[n,k]^T (a torch Linear), fp32 accumulate; bf16 inputs unless typed.
++
++/// A wide prompt's first cuBLASLt heuristic on this GPU is often split-K. That kernel
++/// returns CUBLAS_STATUS_INTERNAL_ERROR, and the fault sticks: the next launch is
++/// CUDA_ERROR_ILLEGAL_ADDRESS and the context is gone. One K order (split-K of 1, no
++/// reduction) is the same product and stays inside the workspace we handed it.
++fn chooseAlgo(lt: *const Library, handle: Handle, desc: MatmulDesc, a: Layout, b: Layout, c: Layout, pref: Preference, workspace_limit: usize) Error!struct { algo: Algo, workspace: usize } {
++    var found: [32]Heuristic = undefined;
++    var count: c_int = 0;
++    try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(handle, desc, a, b, c, c, pref, @intCast(found.len), &found, &count), "cublasLtMatmulAlgoGetHeuristic");
++    var fallback: ?usize = null;
++    var one: ?usize = null;
++    var i: usize = 0;
++    const n: usize = @intCast(count);
++    while (i < n) : (i += 1) {
++        if (found[i].state != 0 or found[i].workspace_size > workspace_limit) continue;
++        if (fallback == null) fallback = i;
++        if (keepsOneKOrder(lt, &found[i].algo)) {
++            one = i;
++            break;
++        }
++    }
++    const at = one orelse fallback orelse return error.NoAlgorithm;
++    const note = struct {
++        var n: u8 = 0;
++    };
++    if (one != null and fallback != null and one.? != fallback.? and note.n < 4) {
++        note.n += 1;
++        std.log.info("cublasLt: a prompt GEMM keeps one K order; the first heuristic splits K", .{});
++    }
++    return .{ .algo = found[at].algo, .workspace = found[at].workspace_size };
++}
++
++fn keepsOneKOrder(lt: *const Library, algo: *const Algo) bool {
++    var splitk: c_int = 0;
++    var scheme: c_int = 0;
++    var written: usize = 0;
++    if (lt.api.cublasLtMatmulAlgoConfigGetAttribute(algo, algo_config_splitk, &splitk, @sizeOf(c_int), &written) != 0 or written != @sizeOf(c_int)) return false;
++    written = 0;
++    if (lt.api.cublasLtMatmulAlgoConfigGetAttribute(algo, algo_config_reduction, &scheme, @sizeOf(c_int), &written) != 0 or written != @sizeOf(c_int)) return false;
++    return splitk <= 1 and scheme == 0;
++}
++
+ pub const Linear = struct {
+     lt: *const Library,
+     handle: Handle,
+@@ -171,12 +213,9 @@
+         errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        var found: [1]Heuristic = undefined;
+-        var count: c_int = 0;
+-        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic");
+-        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+-        self.algo = found[0].algo;
+-        self.workspace_need = found[0].workspace_size;
++        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit);
++        self.algo = chosen.algo;
++        self.workspace_need = chosen.workspace;
+         self.epilogue = .none;
+         if (epilogue != .none) try self.fuse(epilogue, workspace_limit);
+         return self;
+@@ -210,12 +249,9 @@
+         errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        var found: [1]Heuristic = undefined;
+-        var count: c_int = 0;
+-        try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(self.handle, self.desc, self.a, self.b, self.c, self.c, self.pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic mxfp8");
+-        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+-        self.algo = found[0].algo;
+-        self.workspace_need = found[0].workspace_size;
++        const chosen = try chooseAlgo(lt, self.handle, self.desc, self.a, self.b, self.c, self.pref, workspace_limit);
++        self.algo = chosen.algo;
++        self.workspace_need = chosen.workspace;
+         self.epilogue = .none;
+         return self;
+     }
+@@ -323,12 +359,9 @@
+         defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
+         const limit: u64 = workspace_limit;
+         try lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
+-        var found: [1]Heuristic = undefined;
+-        var count: c_int = 0;
+-        try lt.check(api.cublasLtMatmulAlgoGetHeuristic(handle, g.desc, g.a, g.b, g.c, g.c, pref, 1, &found, &count), "cublasLtMatmulAlgoGetHeuristic");
+-        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
+-        g.algo = found[0].algo;
+-        g.workspace_need = found[0].workspace_size;
++        const chosen = try chooseAlgo(lt, handle, g.desc, g.a, g.b, g.c, pref, workspace_limit);
++        g.algo = chosen.algo;
++        g.workspace_need = chosen.workspace;
+         return g;
+     }
+ 
