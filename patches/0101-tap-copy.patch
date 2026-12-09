@@ -1,0 +1,51 @@
+--- a/zig/src/families/inkling2/engine.zig	2026-12-09 16:34:39.512465954 +0100
++++ b/zig/src/families/inkling2/engine.zig	2026-12-09 20:08:22.719752974 +0100
+@@ -417,7 +417,11 @@
+     pub fn prepareTaps(e: *Engine) !void {
+         if (e.taps_on) return;
+         const rb = fw.tapRowBytes(&e.c);
+-        e.taps_p = try cuda.DeviceBuffer.alloc(e.d, e.pass_rows * rb);
++        // Parked boot opens the drafter before materialize sets pass_rows, so the default is
++        // prompt_rows (2048). A 4096-row pass then stores past that buffer (illegal address, the
++        // other rank stays at 100%). wide_rows is the largest pass until the real size is known.
++        const rows = if (e.shell) wide_rows else e.pass_rows;
++        e.taps_p = try cuda.DeviceBuffer.alloc(e.d, rows * rb);
+         e.taps_d = try cuda.DeviceBuffer.alloc(e.d, shared_rows * rb);
+         if (e.st != null) e.held = try cuda.DeviceBuffer.alloc(e.d, e.seqs.len * window_rows * rb);
+         e.graphs.deinit(); // a graph captured before the taps holds none of their launches
+@@ -548,7 +552,7 @@
+             var g = f;
+             g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+-            if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
++            if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift, .cap = e.taps_p.?.len };
+             e.gen += 1;
+             g.run(st, &item) catch |err| {
+                 std.log.err("prefill call at token {d} rows {d} failed", .{ at, n });
+--- a/zig/src/families/inkling2/forward.zig	2026-12-09 12:01:31.123033543 +0100
++++ b/zig/src/families/inkling2/forward.zig	2026-12-09 20:08:22.719423727 +0100
+@@ -273,7 +273,7 @@
+ }
+ 
+ /// Where a call writes its rows' taps: bf16 [rows][taps][hidden] from row `row0` of `buf`.
+-pub const Taps = struct { buf: u64, row0: usize = 0, prenorm48: bool = false, shift: bool = false };
++pub const Taps = struct { buf: u64, row0: usize = 0, prenorm48: bool = false, shift: bool = false, cap: usize = 0 };
+ 
+ /// The tap a layer's input rows fill (null: none): tap j is layer tap_layers[j]'s input, or its output (`shift`).
+ fn tapAt(t: Taps, i: usize) ?usize {
+@@ -1150,9 +1150,14 @@
+     /// Rows [0, n) of bf16 [n][hidden] `src` as tap `j` of the call's taps.
+     fn tap(f: Forward, t: Taps, src: u64, n: usize, j: usize) !void {
+         const h: usize = f.w.config.hidden;
++        const row_bytes = tap_layers.len * h * 2;
++        if (t.cap != 0 and (t.row0 + n) * row_bytes > t.cap) {
++            std.log.err("tap OOB row0 {d} n {d} j {d} row_bytes {d} cap {d}", .{ t.row0, n, j, row_bytes, t.cap });
++            return error.Inkling2Rows;
++        }
+         var a: cuda.Args = .{};
+         a.add(src);
+-        a.add(t.buf + t.row0 * tap_layers.len * h * 2);
++        a.add(t.buf + t.row0 * row_bytes);
+         a.add(@as(i32, @intCast(h)));
+         a.add(@as(i32, tap_layers.len));
+         a.add(@as(i32, @intCast(j)));
