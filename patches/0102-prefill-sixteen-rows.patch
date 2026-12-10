@@ -1,0 +1,15 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -545,7 +545,8 @@
+         var at = start;
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+-            // A 16-row prompt call completes tokens 0..2988 and then illegal-addresses (the sync at
+-            // token 2989). One row is the call a short prompt already finishes on, including its last row.
+-            n = if (at >= 2048) 1 else @min(end - at, most);
++            // The tap buffer covers the whole pass, so a prompt keeps the 16-row step. One row
++            // past 2048 left a long prompt in prefill for many minutes with no token, and every
++            // other request was told the ranks were busy.
++            n = @min(end - at, most);
+             const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
