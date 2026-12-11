@@ -1,0 +1,14 @@
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1466,7 +1466,10 @@
+             var body: Body = .{ .x = x, .B = B, .lnc = max_lnc, .gnc = gnc };
+             const key: EncKey = .{ .B = @intCast(B), .lnc = @intCast(max_lnc), .gnc = @intCast(gnc) };
+             const pt_ptr: u64 = if (x.pool_pages > 0) x.page_table_dev.?.ptr else 0;
+-            const print = cuda.graph_cache.fingerprintOf(&.{ x.x, x.qkv, x.q, x.po, x.pml, x.base, x.kappa, x.enc_meta, pt_ptr });
++            // shed frees the target embedding and restore loads another address. The embed launch inside this
++            // graph keeps the pointer it was captured with, so the fingerprint names it: a reload drops the graph
++            // and the next draft captures the live table instead of reading the freed one.
++            const print = cuda.graph_cache.fingerprintOf(&.{ x.x, x.qkv, x.q, x.po, x.pml, x.base, x.kappa, x.enc_meta, pt_ptr, x.target.embed, x.target.embed_norm });
+             _ = try x.enc_graphs.run(key, x.s, print, .{ .ctx = &body, .run = Body.run });
+             return;
+         }
