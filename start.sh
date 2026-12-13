@@ -12,6 +12,7 @@
 #   CONTEXT=131072 PARALLEL=4 ./start.sh restart
 #   VISION=0 ./start.sh restart          # text only
 #   DRY_RUN=1 ./start.sh                 # print the commands and exit without changing anything
+#   SMOKE=1 ./start.sh                   # also send one completion, which loads the weights
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
@@ -24,6 +25,10 @@ if [[ "$QUANT_KIND" == NVFP4 ]]; then WAIT_TIMEOUT="${WAIT_TIMEOUT:-3600}"; else
 # A parked boot is listening before this. The smoke completion loads the weights,
 # about twenty minutes the first time, so the curl stays up until that reply.
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-2700}"
+# SMOKE=1 sends one chat completion after the API answers. That request loads the weights.
+# The default is off, so ./start.sh leaves the model parked.
+SMOKE="${SMOKE:-0}"
+[[ "$SMOKE" == 0 || "$SMOKE" == 1 ]] || die "SMOKE must be 0 or 1, not $SMOKE"
 MODE=start
 case "${1:-}" in
   restart) MODE=restart; shift ;;
@@ -273,8 +278,9 @@ sleep 0.3
 LOADED_S=$((SECONDS - start))
 log "Cluster ready after ${LOADED_S}s"
 
-step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
+if [[ "$SMOKE" == 1 ]]; then
+step 5 "Smoke test: one chat completion"
 body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
 if smoke=$(curl -s --max-time "$SMOKE_TIMEOUT" "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
@@ -283,6 +289,9 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
+else
+  log "SMOKE=0: no completion, so the weights stay on disk."
+fi
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s (TP=%s, NFS)%s\n\n' "$G" "$SERVED" "$PORT" "$TP" "$R"
