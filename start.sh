@@ -16,7 +16,6 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
-log "park token: $TF_PARK_TOKEN"
 source ./scripts/tp4.sh
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
@@ -35,6 +34,8 @@ case "${1:-}" in
   help) usage; exit 0 ;;
 esac
 for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
+show_park_token() { log "park token: $TF_PARK_TOKEN"; }
+trap show_park_token EXIT
 
 [[ "$TP" == 2 || "$TP" == 4 ]] || die "This recipe runs TP=2 (spark1, spark2) or TP=4 (spark1..spark4), not TP=$TP"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT must be 1..1048576, not $CONTEXT"
@@ -244,7 +245,7 @@ step 4 "Loading: ~${WEIGHTS_GIB} GiB/rank (workers over NFS) + NCCL TP=$TP init"
 NOISE='^\s*$|^=+$|^== PyTorch ==|^NVIDIA Release|Copyright|All rights reserved|PyTorch Version|Various files include|NOTE: CUDA Forward|Using CUDA|cuda-compatibility|Container image|^\[tensorfold\] [^ ]+ "GET /(health|v1/models|models|metrics|stats|slots)[ ?]'
 docker logs -f "$CONTAINER_NAME" > >(grep --line-buffered -v -E "$NOISE" | sed -u "s/^/  ${D}│${R} /") 2>&1 &
 LOGS_PID=$!
-trap 'kill $LOGS_PID 2>/dev/null || true' EXIT
+trap 'kill $LOGS_PID 2>/dev/null || true; show_park_token' EXIT
 
 fail() {
   kill $LOGS_PID 2>/dev/null || true
