@@ -37,6 +37,91 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 show_park_token() { log "park token: $TF_PARK_TOKEN"; }
 trap show_park_token EXIT
 
+# Shed this recipe through the park API and leave the processes up. Prints the HTTP status.
+memguard_park() {
+  local token="${TF_PARK_TOKEN:-}" auth=() nodes="" body code="" attempt part
+  [[ -z "$token" ]] || auth=(-H "Authorization: Bearer $token")
+  local parts=()
+  IFS=',' read -ra parts <<< "${TF_PARK_NODES:-spark-sgta,spark-s0}"
+  for part in "${parts[@]}"; do
+    part="${part//[[:space:]]/}"
+    [[ -n "$part" ]] || continue
+    [[ -z "$nodes" ]] || nodes+=","
+    nodes+="\"$part\""
+  done
+  body="{\"nodes\":[${nodes}],\"holder\":\"memguard\"}"
+  for attempt in 1 2 3 4 5; do
+    code=$(curl -sS -m 180 -o /dev/null -w "%{http_code}" -X POST "${auth[@]}" \
+      -H "Content-Type: application/json" -d "$body" \
+      "http://127.0.0.1:${PORT}/admin/park" || true)
+    [[ "$code" == 200 ]] && { printf "%s" "$code"; return 0; }
+    [[ "$code" == 503 || "$code" == 409 ]] || break
+    sleep 3
+  done
+  printf "%s" "${code:-000}"
+}
+at_least() { python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$1" "$2"; }
+mem_here_gib() { awk '/^MemAvailable:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo; }
+
+# Sample this Spark and the workers. Under the floor, park the weights and leave the containers up.
+# ./stop.sh only if the shed does not bring MemAvailable back.
+start_memguard() {
+  [[ "${MEMGUARD:-1}" == 1 ]] || return 0
+  if (( DRY )); then
+    log "Memory guard: under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s, park the weights and leave the containers up. ./stop.sh only if memory stays under the floor."
+    return 0
+  fi
+  mkdir -p "$RUN_LOG_DIR"
+  ( trap - EXIT
+    under_here=0
+    under_there=0
+    tick=0
+    every=$(( 10 / MEMGUARD_INTERVAL_S )); (( every > 0 )) || every=1
+    while sleep "$MEMGUARD_INTERVAL_S"; do
+      [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" == true ]] || exit 0
+      here=$(mem_here_gib)
+      there=""
+      if (( tick % every == 0 )); then
+        for i in $(worker_ids); do
+          g=$(wssh_n "$i" awk '/^MemAvailable:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo 2>/dev/null || true)
+          [[ -n "$g" ]] || continue
+          if [[ -z "$there" ]] || ! at_least "$g" "$there"; then there=$g; fi
+        done
+      fi
+      tick=$(( tick + 1 ))
+      if [[ -n "$here" ]] && ! at_least "$here" "$MEMGUARD_FLOOR_GIB"; then
+        under_here=$(( under_here + MEMGUARD_INTERVAL_S ))
+      else under_here=0; fi
+      if [[ -n "$there" ]] && ! at_least "$there" "$MEMGUARD_FLOOR_GIB"; then
+        under_there=$(( under_there + MEMGUARD_INTERVAL_S ))
+      else under_there=0; fi
+      (( under_here >= MEMGUARD_HOLD_S || under_there >= MEMGUARD_HOLD_S )) || continue
+      printf '%s [memguard] memory under the %s GiB floor for %s s (here %s, lowest worker %s); parking the weights\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MEMGUARD_FLOOR_GIB" "$MEMGUARD_HOLD_S" "${here:-?}" "${there:-?}"
+      code=$(memguard_park)
+      sleep 5
+      here=$(mem_here_gib)
+      there=""
+      for i in $(worker_ids); do
+        g=$(wssh_n "$i" awk '/^MemAvailable:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo 2>/dev/null || true)
+        [[ -n "$g" ]] || continue
+        if [[ -z "$there" ]] || ! at_least "$g" "$there"; then there=$g; fi
+      done
+      if [[ -n "$here" ]] && at_least "$here" "$MEMGUARD_FLOOR_GIB" && { [[ -z "$there" ]] || at_least "$there" "$MEMGUARD_FLOOR_GIB"; }; then
+        printf '%s [memguard] parked (http %s); memory %s GiB here, %s GiB on the lowest worker; containers stay up\n' \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$here" "${there:-?}"
+        under_here=0; under_there=0
+        continue
+      fi
+      printf '%s [memguard] still under the floor after park (http %s: %s GiB here, %s GiB on the lowest worker); stopping\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "${here:-?}" "${there:-?}"
+      MEMGUARD=0 "$PWD/stop.sh" >/dev/null 2>&1 || true
+      exit 0
+    done
+  ) </dev/null >> "$RUN_LOG_DIR/memguard.log" 2>&1 &
+  log "Memory guard on (pid $!, log $RUN_LOG_DIR/memguard.log). Under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s the weights are parked; ./stop.sh only if that does not free the floor."
+}
+
 [[ "$TP" == 2 || "$TP" == 4 ]] || die "This recipe runs TP=2 (spark1, spark2) or TP=4 (spark1..spark4), not TP=$TP"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT must be 1..1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL must be 1..16, not $PARALLEL"
@@ -229,11 +314,13 @@ here_cmd=(docker run -d --name "$CONTAINER_NAME" --init --restart=no
           tensorfold-native serve "$MODEL_MOUNT" --name "$SERVED_NAME" --host "$HOST" --port "$PORT"
           "${SERVE_ARGS[@]}" ${USER_ARGS[@]+"${USER_ARGS[@]}"})
 if (( DRY )); then
+  start_memguard
   printf '[dry-run rank 0 on %s]\n  %s\n' "$(hostname)" "$(printf '%q ' "${here_cmd[@]}" | sed 's/ $//')"
   exit 0
 fi
 "${here_cmd[@]}" >/dev/null || { STOP_WORKERS=active ./stop.sh >/dev/null 2>&1 || true; die "Failed to start rank 0 on $(hostname)"; }
 log "Started rank 0 on $(hostname) (logs: $RUN_LOG_DIR)"
+start_memguard
 
 if [[ "${FOREGROUND:-0}" == 1 ]]; then
   trap 'STOP_WORKERS=active ./stop.sh; exit 130' INT TERM
