@@ -15,6 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
+log "park token: $TF_PARK_TOKEN"
 source ./scripts/tp4.sh
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }

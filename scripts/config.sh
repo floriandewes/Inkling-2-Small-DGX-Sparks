@@ -291,8 +291,13 @@ prepared_state() {
   echo "model=$MODEL_DIR tp=$TP workers=$(active_workers) nfs=$WORKER_WEIGHTS image=$label patches=$(image_hash)"
 }
 
-# Rank park reaches both containers. Empty stays empty; .env sets the values.
+# Rank park reaches both containers. An explicit token is kept; otherwise a start mints one.
 export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+# An explicit token (the environment, local.sh, or .env) is kept. A start with none mints one.
+if [[ -z "${TF_PARK_TOKEN//[[:space:]]/}" ]]; then
+  TF_PARK_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')
+  export TF_PARK_TOKEN
+fi
 export TF_PARK_HOLDER="${TF_PARK_HOLDER:-inkling}"
 export TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
 export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
