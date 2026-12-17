@@ -304,9 +304,9 @@ export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
 export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
 export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
 
-# Boot with both ranks parked. A completion loads this model (TF_PARK_AUTO). The page plan
-# keeps TF_PARK_WEIGHT_GIB free for the weights. The park token stays empty here.
-export TF_PARK_BOOT="${TF_PARK_BOOT:-1}"
+# Boot loads both ranks. POST /admin/park sheds them and leaves the process up.
+# TF_PARK_WEIGHT_GIB is the room a later reload needs. The park token stays empty here.
+export TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
 export TF_PARK_WEIGHT_GIB="${TF_PARK_WEIGHT_GIB:-${WEIGHTS_GIB:-97}}"
 
 # Under this much free memory for MEMGUARD_HOLD_S, park the weights and leave the containers up.

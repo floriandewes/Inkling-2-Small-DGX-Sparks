@@ -27,7 +27,7 @@ Ranks in the park map are spark-sgta (rank 0) and spark-s0 (rank 1). `TF_PARK_RA
 
 ## Boot parked
 
-`TF_PARK_BOOT` defaults to `1`. `TF_PARK_AUTO` defaults to `1`. `TF_PARK_HOLDER` defaults to `inkling`. `TF_PARK_TOKEN` and `TF_PARK_PEERS` default to empty in `scripts/config.sh`.
+`TF_PARK_BOOT` defaults to `0`. Weights load at boot. `POST /admin/park` sheds the named ranks and leaves the process up. `TF_PARK_AUTO` defaults to `1`. `TF_PARK_HOLDER` defaults to `inkling`. `TF_PARK_TOKEN` and `TF_PARK_PEERS` default to empty in `scripts/config.sh`.
 
 `TF_PARK_WEIGHT_GIB` defaults to `WEIGHTS_GIB`, or `97` if that variable is unset at the export line. `WEIGHTS_GIB` is set earlier in the same file:
 

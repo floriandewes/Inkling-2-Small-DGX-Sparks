@@ -21,11 +21,10 @@ source ./scripts/tp4.sh
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 # EXL3 boots are slow (222,602 per-expert tensors sliced on the host; the 4bpw quant took 38-80 min), so 90 min.
 if [[ "$QUANT_KIND" == NVFP4 ]]; then WAIT_TIMEOUT="${WAIT_TIMEOUT:-3600}"; else WAIT_TIMEOUT="${WAIT_TIMEOUT:-5400}"; fi
-# A parked boot is listening before this. The smoke completion loads the weights,
-# about twenty minutes the first time, so the curl stays up until that reply.
+# Boot loads the weights before the API answers. The curl stays up through that load.
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-2700}"
-# SMOKE=1 sends one chat completion after the API answers. That request loads the weights.
-# The default is off, so ./start.sh leaves the model parked.
+# SMOKE=1 sends one chat completion after the API answers. SMOKE=0 skips that chat.
+# Weights are already loaded. POST /admin/park is what sheds them.
 SMOKE="${SMOKE:-0}"
 [[ "$SMOKE" == 0 || "$SMOKE" == 1 ]] || die "SMOKE must be 0 or 1, not $SMOKE"
 MODE=start
