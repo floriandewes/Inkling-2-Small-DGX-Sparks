@@ -1,0 +1,232 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 08e1746..708752f 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -441,6 +441,7 @@ pub const Engine = struct {
+         if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
++        st.touchSlot(e.slot);
+         const end = @min(ids.len, start + rows);
+         try st.ensurePages(e.slot, end + window_rows, &e.states);
+         try st.syncPageTable(e.stream);
+@@ -519,7 +520,10 @@ pub const Engine = struct {
+             items[i] = .{ .slot = p.slot, .ids = ids[rows..][0..p.ids.len] };
+             rows += p.ids.len;
+         }
+-        for (parts) |p| try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        for (parts) |p| {
++            st.touchSlot(p.slot);
++            try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        }
+         try st.syncPageTable(e.stream);
+         const all_greedy = blk: {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index a4f5016..69e4b55 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -495,6 +495,8 @@ pub const State = struct {
+     free_pages: usize = 0,
+     page_table_dirty: bool = false,
+     slot_active: []bool = &.{},
++    slot_used: []u64 = &.{}, // monotonic recency stamp per slot (updated identically on all ranks)
++    use_tick: u64 = 0,
+     layer_global: []bool = &.{},
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, s: Shape, slots: usize) !State {
+@@ -510,6 +512,8 @@ pub const State = struct {
+         st.conv = try gpa.alloc([4]u64, c.layers);
+         st.pos = try gpa.alloc(usize, slots);
+         @memset(st.pos, 0);
++        st.slot_used = try gpa.alloc(u64, slots);
++        @memset(st.slot_used, 0);
+         st.ring = .{ s.sliding(c).ring, s.global().ring };
+         const pool_toks = if (s.kv4) globalPoolTokens() else 0;
+         if (pool_toks > 0) {
+@@ -589,8 +593,16 @@ pub const State = struct {
+         return st.pagesMissing(slot, tokens, fresh) <= st.pagesSpare(slot) + own;
+     }
+ 
++    /// Record that `slot` is being used now (identical across all ranks).
++    pub fn touchSlot(st: *State, slot: usize) void {
++        if (slot >= st.slot_used.len) return;
++        st.use_tick += 1;
++        st.slot_used[slot] = st.use_tick;
++    }
++
+     pub fn ensurePages(st: *State, slot: usize, needed_tokens: usize, kept_store: anytype) !void {
+         if (st.pool_pages == 0) return;
++        st.touchSlot(slot);
+         const want = @min(st.max_pages, (needed_tokens + page_tokens - 1) / page_tokens);
+         const row = st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
+         var missing: usize = 0;
+@@ -599,12 +611,21 @@ pub const State = struct {
+         };
+         if (missing == 0) return;
+         if (missing > st.free_pages) {
+-            // Reclaim pages from inactive slots (kept prompt snapshots) before refusing.
+-            for (0..st.slots) |other| {
+-                if (other == slot or st.slot_active[other]) continue;
+-                kept_store.overwrite(other, 0);
+-                st.freeSlotPages(other);
+-                if (st.free_pages >= missing) break;
++            // Reclaim pages from inactive slots (kept prompt snapshots) in LRU order before refusing.
++            while (st.free_pages < missing) {
++                var victim: ?usize = null;
++                var oldest: u64 = std.math.maxInt(u64);
++                for (0..st.slots) |other| {
++                    if (other == slot or st.slot_active[other] or st.pagesHeld(other) == 0) continue;
++                    const used: u64 = if (other < st.slot_used.len) st.slot_used[other] else 0;
++                    if (victim == null or used < oldest) {
++                        oldest = used;
++                        victim = other;
++                    }
++                }
++                const v = victim orelse break;
++                kept_store.overwrite(v, 0);
++                st.freeSlotPages(v);
+             }
+         }
+         if (missing > st.free_pages) return error.ContextFull;
+@@ -660,6 +681,8 @@ pub const State = struct {
+     pub fn reset(st: *State) !void {
+         for (st.bufs.items) |b| try b.fill8(0, null);
+         @memset(st.pos, 0);
++        if (st.slot_used.len > 0) @memset(st.slot_used, 0);
++        st.use_tick = 0;
+         if (st.pool_pages > 0) {
+             @memset(st.page_table_host, -1);
+             @memset(st.page_free, true);
+@@ -687,6 +710,7 @@ pub const State = struct {
+         if (st.page_table_host.len > 0) st.gpa.free(st.page_table_host);
+         if (st.page_free.len > 0) st.gpa.free(st.page_free);
+         if (st.slot_active.len > 0) st.gpa.free(st.slot_active);
++        if (st.slot_used.len > 0) st.gpa.free(st.slot_used);
+         if (st.layer_global.len > 0) st.gpa.free(st.layer_global);
+         for (st.bufs.items) |*b| b.free();
+         st.bufs.deinit(st.gpa);
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 6735dd6..e25dbe5 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -140,23 +140,47 @@ pub const Lanes = struct {
+         return false;
+     }
+ 
+-    /// A free slot: the kept state's when it is free, else the free one holding the fewest kept states.
++    /// Pick a free slot when a request has no usable kept state: prefer empty slots (0 kept states),
++    /// then the least-recently-used slot (breaking ties by fewest kept states, then lowest index).
++    pub fn pickFreeSlot(slots: usize, is_taken: []const bool, states_on: []const usize, slot_used: []const u64) ?u32 {
++        var best: ?u32 = null;
++        var best_has_states: bool = true;
++        var best_used: u64 = std.math.maxInt(u64);
++        var best_held: usize = std.math.maxInt(usize);
++        for (0..slots) |i| {
++            if (is_taken[i]) continue;
++            const n = states_on[i];
++            const has_states = n > 0;
++            const used: u64 = if (i < slot_used.len) slot_used[i] else 0;
++            const better = best == null or
++                (!has_states and best_has_states) or
++                (has_states == best_has_states and (used < best_used or (used == best_used and n < best_held)));
++            if (better) {
++                best = @intCast(i);
++                best_has_states = has_states;
++                best_used = used;
++                best_held = n;
++            }
++        }
++        return best;
++    }
++
++    /// A free slot: the kept state's when it is free, else an empty slot or the least-recently-used free slot.
+     fn pick(self: *const Lanes, s: *const lanes.Stream) !u32 {
+         if (s.reuse.saved) |saved| {
+             const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+             if (self.x.e.states.where(k.id)) |w| if (!self.taken(w.slot)) return @intCast(w.slot);
+         }
+-        var best: ?u32 = null;
+-        var held: usize = std.math.maxInt(usize);
+-        for (0..self.x.e.slotCount()) |i| {
+-            if (self.taken(i)) continue;
+-            const n = self.x.e.states.on(i);
+-            if (n < held) {
+-                held = n;
+-                best = @intCast(i);
+-            }
++        const n_slots = self.x.e.slotCount();
++        var is_taken: [engine.max_shared]bool = @splat(false);
++        var states_on: [engine.max_shared]usize = @splat(0);
++        const cap = @min(n_slots, engine.max_shared);
++        for (0..cap) |i| {
++            is_taken[i] = self.taken(i);
++            states_on[i] = self.x.e.states.on(i);
+         }
+-        return best orelse error.NoFreeSlot;
++        const used: []const u64 = if (self.x.e.st) |*st| st.slot_used else &.{};
++        return pickFreeSlot(cap, is_taken[0..cap], states_on[0..cap], used) orelse error.NoFreeSlot;
+     }
+ 
+     /// The stream's slot bound.
+diff --git a/zig/src/families/inkling2/pool_room_test.zig b/zig/src/families/inkling2/pool_room_test.zig
+index ef4ad88..773b929 100644
+--- a/zig/src/families/inkling2/pool_room_test.zig
++++ b/zig/src/families/inkling2/pool_room_test.zig
+@@ -7,7 +7,9 @@ const page = fw.page_tokens;
+ /// The prompt cache as ensurePages sees it: inactive slots it empties.
+ const Kept = struct {
+     emptied: usize = 0,
+-    pub fn overwrite(k: *Kept, _: usize, _: usize) void {
++    evicted: [8]usize = @splat(0),
++    pub fn overwrite(k: *Kept, slot: usize, _: usize) void {
++        if (k.emptied < k.evicted.len) k.evicted[k.emptied] = slot;
+         k.emptied += 1;
+     }
+ };
+@@ -105,3 +107,45 @@ test "pool: two long streams on one pool, the night it stopped: the second is to
+     active[0] = false; // once slot 0's stream ends, its pages (a kept state) come back
+     try std.testing.expect(st.pagesFit(1, 385_461 + 8, true));
+ }
++
++test "pool: ensurePages reclaims inactive slots in LRU order instead of index order (issue #24)" {
++    // 3 slots, 6 pages total: slot 0 holds 3 pages (recently used), slot 1 holds 3 pages (older),
++    // slot 2 is active and needs 2 pages. Without LRU reclamation, slot 0 is evicted first by index.
++    var table: [3 * 4]i32 = @splat(-1);
++    var free: [6]bool = @splat(false);
++    var active = [_]bool{ false, false, true };
++    var st: fw.State = .{ .gpa = std.testing.allocator, .slots = 3, .pool_pages = 6, .max_pages = 4 };
++    st.page_table_host = &table;
++    st.page_free = &free;
++    st.slot_active = &active;
++    st.free_pages = 0;
++    // Slot 1 allocated first (older), slot 0 allocated second (more recently used).
++    table[1 * 4 + 0] = 0;
++    table[1 * 4 + 1] = 1;
++    table[1 * 4 + 2] = 2;
++    table[0 * 4 + 0] = 3;
++    table[0 * 4 + 1] = 4;
++    table[0 * 4 + 2] = 5;
++    var used = [_]u64{ 20, 5, 25 };
++    st.slot_used = &used;
++    var kept: Kept = .{};
++    try st.ensurePages(2, 2 * page, &kept);
++    try std.testing.expectEqual(@as(usize, 1), kept.emptied);
++    try std.testing.expectEqual(@as(usize, 1), kept.evicted[0]); // slot 1 (LRU), NOT slot 0!
++    try std.testing.expectEqual(@as(usize, 3), st.pagesHeld(0)); // slot 0's kept state survived
++}
++
++test "pool: pickFreeSlot prefers empty slots then LRU over fewest kept states (issue #24)" {
++    const ln = @import("lanes.zig");
++    // Slot 0: recently active conversation with 1 kept state; slot 1: older idle slot with 5 kept states.
++    // LRU must pick slot 1 rather than clobbering slot 0's active conversation.
++    try std.testing.expectEqual(
++        @as(?u32, 1),
++        ln.Lanes.pickFreeSlot(2, &.{ false, false }, &.{ 1, 5 }, &.{ 20, 5 }),
++    );
++    // Empty slot (0 kept states) always wins over any slot holding kept states.
++    try std.testing.expectEqual(
++        @as(?u32, 2),
++        ln.Lanes.pickFreeSlot(3, &.{ false, false, false }, &.{ 1, 5, 0 }, &.{ 20, 5, 30 }),
++    );
++}

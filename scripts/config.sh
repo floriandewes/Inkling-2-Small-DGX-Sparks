@@ -149,6 +149,27 @@ if [[ "$TP" == 2 && "$DRAFTS" == 0 ]]; then
   export TF_INKLING2_L2_STAGE="${TF_INKLING2_L2_STAGE:-1}"
   export TF_INKLING2_L2_PREFETCH="${TF_INKLING2_L2_PREFETCH:-1}"
 fi
+# Patch 0107: after a round the depth rule grants no drafts, re-probe after 2 plain rounds instead of 8
+# (depth_probe_every; the doubling up to plain_wait_most stays). Adopted 2026-12-04 (runs/sweep-20261204/out-wait):
+# x1 step ms a token -7.0% prose, -2.8% code, count flat, x2/x4 flat (shared rounds price a probe by stale chances: 0108).
+# `draft: false` replies are unchanged; drafted greedy replies fork on near-ties like any verify-width change.
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_PLAIN_WAIT="${TF_INKLING2_PLAIN_WAIT:-2}"
+fi
+# Patch 0108: in a shared round a stream whose last grant was no drafts holds its probe depth when plain_guard's
+# probe fires, instead of an allocation priced by the chances that lost the grant (which kept x2 streams plain to the
+# end of each request). Adopted 2026-12-05 (runs/sweep-20261204/out-probe): x2 aggregate +2.6% (3/3 reps), x4 and
+# x1 neutral, `draft: false` replies unchanged.
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_SHARED_PROBE="${TF_INKLING2_SHARED_PROBE:-1}"
+fi
+# Patch 0109: in a shared round a stream whose last grant was positive and whose next hold is cut to none is recorded
+# as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of staying latched
+# plain. Adopted 2026-12-06 (runs/sweep-20261204/out-unlatch2, out-unlatch2-x24): prevents intermittent x2/x4 latch
+# collapses (+16-43% code, +47-72% count when latched; zero cost when unlatched; x1/serial unchanged).
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_SHARED_UNLATCH="${TF_INKLING2_SHARED_UNLATCH:-1}"
+fi
 # The depth rule's verify costs with drafts, measured on this cluster (TF_INKLING2_VERIFY_TRACE=1, distinct prompts):
 # a lone stream's window ms by rows, and a shared forward's ms by total rows. Without them it drafts full blocks in
 # shared rounds (4x distinct 42.6 tok/s instead of 58.9).

@@ -1,0 +1,141 @@
+From 732d270215cc1915b97f6b71a7c6c14bcc324675 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Fri, 4 Dec 2026 15:09:35 -0800
+Subject: [PATCH] 0107 inkling2: TF_INKLING2_PLAIN_WAIT sets the plain rounds
+ after a zero grant before DSpark re-probes
+
+The depth rule's plain_guard (on for DSpark, dspark.zig) sits a stream out for depth_probe_every = 8 rounds
+(7 plain rounds, then a probe of draft_slack drafts) after any round it grants no drafts, doubling the wait on
+each failed probe up to plain_wait_most = 128. A 2026-12-04 VERIFY_TRACE run on DERISKED prose shows 24% of lone
+rounds (19% of verify ms) in exactly such 7-round runs, every one after a single low-chance hold (p1 0.12-0.26),
+and every following probe succeeded (the wait never doubled): transient dips, not a drafter gone bad.
+
+TF_INKLING2_PLAIN_WAIT=N (u32, unset or 0 = 8, the old behaviour) sets that first wait: Constants.plain_wait_first,
+plumbed drafter contract -> Model.plain_wait -> config.k like copy_first. Failed probes still double it up to 128,
+and the depth-probe cadence (depth_probe_every) is unchanged. Policy only: verify widths change, so greedy tokens
+can move at near-ties (the known draft-vs-nodraft class); no kernel changes.
+---
+ zig/src/core/lanes/config.zig          |  2 ++
+ zig/src/core/lanes/depth.zig           | 10 ++++++++--
+ zig/src/core/lanes/depth_constants.zig |  1 +
+ zig/src/core/lanes/drafted.zig         |  1 +
+ zig/src/core/lanes/drafter.zig         |  1 +
+ zig/src/families/inkling2/dspark.zig   |  2 +-
+ zig/src/platform/environment.zig       |  1 +
+ 7 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 94c02370b..0816c1471 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -52,6 +52,7 @@ pub const Model = struct {
+     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+     plain_streams: u32 = 0, // a shared round with this many streams or more drafts none (0: off)
+     copy_first: bool = false, // a copy ahead takes the round: the head holds no drafts for it (a drafter's own pass)
++    plain_wait: u32 = 0, // Drafter.plain_wait: plain rounds after a grant of none before the first probe (0: the rule's own)
+     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass, timed at load
+     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
+     join_tail: bool = false, // a prompt in pieces leaves its last token for the next shared round's window (Backend.join)
+@@ -197,6 +198,7 @@ pub const Config = struct {
+                 .grant_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).grant_slack,
+                 .short_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).short_slack,
+                 .copy_first = m.copy_first and !m.context_copies,
++                .plain_wait_first = m.plain_wait,
+                 .floor_rates = m.floor_rates,
+                 .hold_costs = m.hold_costs,
+             },
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 9048dc58e..8a945cf71 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -238,10 +238,16 @@ pub const Rule = struct {
+         return .{ .rows = best, .drafted = drafted };
+     }
+ 
++    /// Plain rounds after a grant of none before the first probe: Constants.plain_wait_first, else depth_probe_every
++    /// (TF_INKLING2_PLAIN_WAIT through the drafter contract).
++    fn firstWait(r: *const Rule) u64 {
++        return if (r.k.plain_wait_first > 0) r.k.plain_wait_first else r.k.depth_probe_every;
++    }
++
+     /// One draft after `wait` plain rounds in a row; each probe doubles the wait until drafting wins again.
+     fn probePlain(r: *Rule, st: *State) bool {
+         st.plain = (st.plain orelse 0) + 1;
+-        const wait = st.wait orelse r.k.depth_probe_every;
++        const wait = st.wait orelse r.firstWait();
+         if (st.plain.? < wait) return false;
+         st.plain = 0;
+         st.wait = @min(2 * wait, r.k.plain_wait_most);
+@@ -261,7 +267,7 @@ pub const Rule = struct {
+         const st = &who.state.*.?;
+         if (granted == 0) return if (!r.plain_guard or r.probePlain(st)) @min(most, r.k.draft_slack) else 0;
+         st.plain = 0;
+-        st.wait = r.k.depth_probe_every;
++        st.wait = r.firstWait();
+         return @min(most, @as(i64, granted) + r.slack(who));
+     }
+ 
+diff --git a/zig/src/core/lanes/depth_constants.zig b/zig/src/core/lanes/depth_constants.zig
+index 45cd577b1..eb3772a67 100644
+--- a/zig/src/core/lanes/depth_constants.zig
++++ b/zig/src/core/lanes/depth_constants.zig
+@@ -10,6 +10,7 @@ pub const Constants = struct {
+     plain_margin: f64 = 1.05, // a drafted depth must beat plain rounds' tokens a ms by this much
+     depth_margin: f64 = 1.05, // another depth must beat the one a stream holds by this much: a round's estimate is noisy
+     plain_wait_most: u64 = 128, // plain rounds between probes at most
++    plain_wait_first: u64 = 0, // plain rounds after a grant of none before the first probe (0: depth_probe_every)
+     draft_slack: i64 = 2, // drafts a stream offers past what its last shared round granted it
+     grant_slack: i64 = 1, // granted depths: drafts past a grant that verified every draft the stream held
+     short_slack: i64 = 0, // granted depths: drafts past a grant that left some of them unverified
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index b5c4bf12a..e8e643035 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -116,6 +116,7 @@ pub const Drafted = struct {
+         m.draft_probabilities = false;
+         m.head_trees = d.trees;
+         m.copy_first = d.copy_first;
++        m.plain_wait = d.plain_wait;
+         m.hold_costs = d.hold_costs;
+         if (d.chances and x.drafter.vtable.chances != null) {
+             // a chain's drafts priced by the drafter's own chances; the next hold as deep as the grant and its slack
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index 3a0b5dd83..b6871b1b7 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -25,6 +25,7 @@ pub const Facts = struct {
+     confidence_floor: ?f64 = null, // with chances: every round drafts the deepest chain and verifies drafts this likely
+     slack: u32 = 0, // with chances: drafts a hold offers past the stream's last grant (0: the depth rule's own)
+     copy_first: bool = false, // a hold costs a pass of its own: none is asked for a stream with a copy ahead
++    plain_wait: u32 = 0, // plain_guard: plain rounds after a grant of none before the first probe (0: the rule's own)
+     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // that pass's ms by blocks and depth (timed at load)
+ };
+ 
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 979f80278..a8716f077 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1040,7 +1040,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false, .plain_wait = @import("sys").environment.read(u32, "TF_INKLING2_PLAIN_WAIT", 0) catch 0 };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cad7d055d..515620ed5 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -229,6 +229,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+-- 
+2.56.1
+

@@ -1,0 +1,131 @@
+From 8cce85a0e2350d9d8518d17817f55920911581e2 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sat, 5 Dec 2026 18:49:50 -0800
+Subject: [PATCH] 0109 inkling2: TF_INKLING2_SHARED_UNLATCH re-probes a shared
+ stream whose hold was cut after a positive grant
+
+In a shared (x2/x4) round a stream's grant and draft chances refresh only when it holds. When the budget prices a
+stream's next hold to none while its last grant was positive, the stream keeps that grant: grantDepth takes the
+positive-grant path (no plain_guard probe), the allocation and payHoldsFor see the same stale inputs, and every later
+round cuts it again. It stays plain until the learned shared price drifts. A 2026-12-06 TF_SHARED_PRICE_LOG of the
+x4 prose bench (runs/sweep-20261204/out-x4lev/ctlx): 91% of stream-rounds plan no hold, and 99% of those lie in runs
+that began with such a cut (37 runs, up to 416 rounds); runs after a grant of none last 1 round (0108's probe).
+
+TF_INKLING2_SHARED_UNLATCH=1 (default 0) records a grant of none for such a stream, so plain_guard's probe re-prices
+it after TF_INKLING2_PLAIN_WAIT plain rounds (with TF_INKLING2_SHARED_PROBE, at its probe depth unpriced); a probe the
+verify grants returns it to the positive-grant path. A policy change: greedy output keeps its bits up to verify-width
+near-ties.
+---
+ zig/src/core/lanes/config.zig          | 2 ++
+ zig/src/core/lanes/depth_constants.zig | 1 +
+ zig/src/core/lanes/drafted.zig         | 1 +
+ zig/src/core/lanes/drafter.zig         | 1 +
+ zig/src/core/lanes/shared_drafts.zig   | 9 +++++++++
+ zig/src/families/inkling2/dspark.zig   | 2 +-
+ zig/src/platform/environment.zig       | 1 +
+ 7 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 00cad2a37..6257dbec4 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -54,6 +54,7 @@ pub const Model = struct {
+     copy_first: bool = false, // a copy ahead takes the round: the head holds no drafts for it (a drafter's own pass)
+     plain_wait: u32 = 0, // Drafter.plain_wait: plain rounds after a grant of none before the first probe (0: the rule's own)
+     shared_probe: bool = false, // Drafter.shared_probe: a shared round's zero-grant probe holds its depth unpriced
++    shared_unlatch: bool = false, // Drafter.shared_unlatch: a shared round's cut hold after a positive grant counts as a grant of none
+     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // a drafter's own hold pass, timed at load
+     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
+     join_tail: bool = false, // a prompt in pieces leaves its last token for the next shared round's window (Backend.join)
+@@ -201,6 +202,7 @@ pub const Config = struct {
+                 .copy_first = m.copy_first and !m.context_copies,
+                 .plain_wait_first = m.plain_wait,
+                 .shared_probe = m.shared_probe,
++                .shared_unlatch = m.shared_unlatch,
+                 .floor_rates = m.floor_rates,
+                 .hold_costs = m.hold_costs,
+             },
+diff --git a/zig/src/core/lanes/depth_constants.zig b/zig/src/core/lanes/depth_constants.zig
+index a54836f03..9f55bedfb 100644
+--- a/zig/src/core/lanes/depth_constants.zig
++++ b/zig/src/core/lanes/depth_constants.zig
+@@ -12,6 +12,7 @@ pub const Constants = struct {
+     plain_wait_most: u64 = 128, // plain rounds between probes at most
+     plain_wait_first: u64 = 0, // plain rounds after a grant of none before the first probe (0: depth_probe_every)
+     shared_probe: bool = false, // shared rounds: a zero-grant stream's fired probe holds its probe depth, unpriced
++    shared_unlatch: bool = false, // shared rounds: a stream granted drafts whose next hold prices to none is set to a grant of none
+     draft_slack: i64 = 2, // drafts a stream offers past what its last shared round granted it
+     grant_slack: i64 = 1, // granted depths: drafts past a grant that verified every draft the stream held
+     short_slack: i64 = 0, // granted depths: drafts past a grant that left some of them unverified
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index fc137041f..b3b1bf8a6 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -118,6 +118,7 @@ pub const Drafted = struct {
+         m.copy_first = d.copy_first;
+         m.plain_wait = d.plain_wait;
+         m.shared_probe = d.shared_probe;
++        m.shared_unlatch = d.shared_unlatch;
+         m.hold_costs = d.hold_costs;
+         if (d.chances and x.drafter.vtable.chances != null) {
+             // a chain's drafts priced by the drafter's own chances; the next hold as deep as the grant and its slack
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index 2a51afb2b..063ad873e 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -27,6 +27,7 @@ pub const Facts = struct {
+     copy_first: bool = false, // a hold costs a pass of its own: none is asked for a stream with a copy ahead
+     plain_wait: u32 = 0, // plain_guard: plain rounds after a grant of none before the first probe (0: the rule's own)
+     shared_probe: bool = false, // with chances: a shared round's zero-grant probe holds its depth, not a stale-priced none
++    shared_unlatch: bool = false, // with chances: a shared round's hold cut after a positive grant re-probes as after a grant of none
+     hold_costs: []const @import("hold_price.zig").HoldCost = &.{}, // that pass's ms by blocks and depth (timed at load)
+ };
+ 
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 26ad4c9c6..2757c6c5b 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -74,6 +74,15 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+         if (neural[i] and budget.* == 0 and w.granted == @as(?u32, 0)) budget.* = l.depths[i];
+     };
+     if (limits) |l| if (e.cfg.granted_depth) try payReserved(e, l.who, probs, heads, sampled, out);
++    // A stream whose last grant was positive keeps that grant and its chances until it holds again (both refresh only
++    // with a hold), so once its next hold prices to none here, every later round prices it from the same inputs to
++    // none again: it stays plain until the learned shared price drifts (a 2026-12-06 TF_SHARED_PRICE_LOG of x4 prose:
++    // 99% of plain stream-rounds, runs up to 416 rounds). Constants.shared_unlatch records a grant of none for it
++    // instead, so plain_guard's probe re-prices it after plain_wait rounds (with shared_probe, at its probe depth).
++    if (limits) |l| if (e.cfg.granted_depth and e.rule.k.shared_unlatch) for (heads, out, l.who) |i, budget, w| {
++        const last = w.granted orelse continue;
++        if (neural[i] and budget == 0 and last > 0) plans[i].stream.granted = 0;
++    };
+ }
+ 
+ // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 23a958ddf..405166343 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1040,7 +1040,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false, .plain_wait = @import("sys").environment.read(u32, "TF_INKLING2_PLAIN_WAIT", 0) catch 0, .shared_probe = @import("sys").environment.read(bool, "TF_INKLING2_SHARED_PROBE", false) catch false };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false, .plain_wait = @import("sys").environment.read(u32, "TF_INKLING2_PLAIN_WAIT", 0) catch 0, .shared_probe = @import("sys").environment.read(bool, "TF_INKLING2_SHARED_PROBE", false) catch false, .shared_unlatch = @import("sys").environment.read(bool, "TF_INKLING2_SHARED_UNLATCH", false) catch false };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 4c4a59de0..76c191a27 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -230,6 +230,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
++    .{ .name = "TF_INKLING2_SHARED_UNLATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream granted drafts whose next hold prices to none is recorded as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of the stale grant keeping it plain; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_PROBE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream whose last grant was no drafts holds its probe depth when plain_guard's probe fires, instead of the allocation priced by the chances that lost that grant; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+-- 
+2.56.1
+

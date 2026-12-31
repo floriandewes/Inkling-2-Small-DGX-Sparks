@@ -1,0 +1,305 @@
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 979f802..6aba872 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -931,6 +931,17 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    /// Pages ensurePagesRange would take for these rows, changing nothing.
++    fn pagesMissing(x: *const Drafter, slot: usize, from_tok: usize, end_tok: usize) usize {
++        if (x.pool_pages == 0 or end_tok <= from_tok) return 0;
++        const row = x.page_table_host[slot * x.max_pages ..][0..x.max_pages];
++        var n: usize = 0;
++        for (from_tok / chunk..@min(x.max_pages, std.math.divCeil(usize, end_tok, chunk) catch unreachable)) |lp| {
++            n += @intFromBool(row[lp] < 0);
++        }
++        return n;
++    }
++
+     fn ensurePagesRange(x: *Drafter, slot: usize, from_tok: usize, end_tok: usize) !void {
+         if (x.pool_pages == 0 or end_tok <= from_tok) return;
+         const p0 = from_tok / chunk;
+@@ -1936,6 +1947,9 @@ pub const Drafter = struct {
+                     @bitCast(inv_t),
+                 };
+             }
++            var missing: usize = 0; // a full pool fails here, before the other rank holds alike and stops on it
++            for (batch[0..nb]) |it| missing += x.pagesMissing(it.l.slot, @intCast(it.l.from), @intCast(it.anchor + block));
++            if (missing > x.free_pages) return error.ContextFull;
+             try x.tell(.hold, nb, words[0 .. nb * hold_item_words]);
+             const t0: ?u64 = if (@import("lanes.zig").trace()) @import("lanes.zig").clockNs() else null;
+             try x.encodeBatch(batch[0..nb]);
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828..a39b438 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -415,6 +415,23 @@ pub const Engine = struct {
+         return .{ .d = e.d, .m = &e.m, .w = &e.w, .b = b, .shape = shape, .stream = e.stream, .exchange = e.exchange };
+     }
+ 
++    /// Whether prefillChunk's pass gets its pool pages, asked before the step goes out (a pass from 0 clears its slot).
++    pub fn chunkFits(e: *const Engine, len: usize, start: usize, rows: usize) bool {
++        return e.st.?.pagesFit(e.slot, @min(len, start + rows) + window_rows, start == 0);
++    }
++
++    /// Whether verifyShared's rows fit: each stream's context, and the pool pages they lack all together.
++    pub fn sharedFits(e: *const Engine, parts: []const Part) bool {
++        const st = &e.st.?;
++        var missing: usize = 0;
++        for (parts) |p| {
++            if (p.slot >= st.pos.len) return false; // verifyShared would refuse it on every rank: not sent either
++            if (st.pos[p.slot] + p.ids.len + 1 > e.capacity) return false;
++            missing += st.pagesMissing(p.slot, st.pos[p.slot] + p.ids.len + window_rows, false);
++        }
++        return parts.len == 0 or missing <= st.pagesSpare(parts[0].slot);
++    }
++
+     /// Up to `rows` rows (prompt_rows, or pass_rows when no kept mark falls inside) of the bound slot's prompt from
+     /// `start` (a grid step; 0: a fresh pass); the first token once it ends the prompt.
+     pub fn prefillChunk(e: *Engine, ids: []const u32, start: usize, rows: usize) !?u32 {
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7f..0870c76 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -241,6 +241,8 @@ pub const Leader = struct {
+             const w = x.e.states.where(id) orelse return error.SnapshotStale;
+             if (w.at != start or w.slot != x.e.slot) return error.BadChunk;
+         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
++        // a full pool, too: the other ranks would stop on it, rank 0 fails only this stream
++        if (!x.e.chunkFits(ids.len, start, rows)) return error.ContextFull;
+         try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
+         if (from) |id| try x.e.restoreState(id);
+         return x.e.prefillChunk(ids, start, rows);
+@@ -265,6 +267,7 @@ pub const Leader = struct {
+             @memcpy(buf[n..][0..p.ids.len], p.ids);
+             n += p.ids.len;
+         }
++        if (!x.e.sharedFits(parts)) return error.ContextFull; // decided here, before any rank runs it
+         try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len), .flags = @intFromBool(structured) }, buf[0..n]);
+         try x.e.verifyShared(parts, structured);
+     }
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f1..0f90f0d 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -555,6 +555,40 @@ pub const State = struct {
+         return st;
+     }
+ 
++    /// Pages `slot` holds in the pool.
++    pub fn pagesHeld(st: *const State, slot: usize) usize {
++        if (st.pool_pages == 0) return 0;
++        var n: usize = 0;
++        for (st.page_table_host[slot * st.max_pages ..][0..st.max_pages]) |p| n += @intFromBool(p >= 0);
++        return n;
++    }
++
++    /// Pages ensurePages would take for `slot` to hold `tokens` rows; `fresh`: a pass from 0 (clearSlot empties it).
++    pub fn pagesMissing(st: *const State, slot: usize, tokens: usize, fresh: bool) usize {
++        if (st.pool_pages == 0) return 0;
++        const want = @min(st.max_pages, (tokens + page_tokens - 1) / page_tokens);
++        if (fresh) return want;
++        var n: usize = 0;
++        for (st.page_table_host[slot * st.max_pages ..][0..want]) |p| n += @intFromBool(p < 0);
++        return n;
++    }
++
++    /// Pages ensurePages can hand out to `slot`: the free ones and every other inactive slot's (it reclaims them).
++    pub fn pagesSpare(st: *const State, slot: usize) usize {
++        var n = st.free_pages;
++        for (0..st.slots) |o| if (o != slot and st.slot_active.len > o and !st.slot_active[o]) {
++            n += st.pagesHeld(o);
++        };
++        return n;
++    }
++
++    /// Whether ensurePages(slot, tokens) succeeds (after clearSlot when `fresh`), changing nothing.
++    pub fn pagesFit(st: *const State, slot: usize, tokens: usize, fresh: bool) bool {
++        if (st.pool_pages == 0) return true;
++        const own = if (fresh) st.pagesHeld(slot) else 0;
++        return st.pagesMissing(slot, tokens, fresh) <= st.pagesSpare(slot) + own;
++    }
++
+     pub fn ensurePages(st: *State, slot: usize, needed_tokens: usize, kept_store: anytype) !void {
+         if (st.pool_pages == 0) return;
+         const want = @min(st.max_pages, (needed_tokens + page_tokens - 1) / page_tokens);
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index aea5de4..2e72d34 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -45,6 +45,7 @@ test {
+     _ = loop_model;
+     _ = loop_math_cuda;
+     _ = @import("shared_kernels_test.zig");
++    _ = @import("pool_room_test.zig");
+     _ = pictures;
+     _ = chat;
+     _ = admit;
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 589a5f2..3353673 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -183,26 +183,47 @@ pub const Lanes = struct {
+         try self.x.bind(l.slot);
+         try self.x.begin(s.sampling);
+         s.cached = 0;
+         const from = if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len, l.slot);
++        if (!self.room(s, l.slot, from == null)) return error.LaneMemory; // the host requeues it until a stream ends
+         if (l.pictures) {
+             // core's cache_images.zig already keys kept states by every image's exact (at, tokens, gh, gw, hash),
+             // so image-bearing conversations can resume and keep safely; only encode images past the resumed prefix.
+             var pics: [64]image.Prepared = undefined;
+             const spans = try pictures.fromRequest(self.x.e.gpa, ids, s.images, &pics);
+             defer self.x.e.gpa.free(spans);
+             const resume_at: usize = if (from) |r| r.at else 0;
+             var need_pics: [64]image.Prepared = undefined;
+             var need_spans: [64]vision.Span = undefined;
+             var need_n: usize = 0;
+             var row: u32 = 0;
+             for (pics[0..s.images.len], spans) |p, sp| {
+                 if (@as(usize, sp.at) + sp.n <= resume_at) continue;
+                 need_pics[need_n] = p;
+                 need_spans[need_n] = .{ .at = sp.at, .n = sp.n, .row = row };
+                 row += sp.n;
+                 need_n += 1;
+             }
+             if (need_n > 0) try self.x.images(need_pics[0..need_n], need_spans[0..need_n]);
+         }
+         return from;
++    }
++
++    /// The pool rows a stream may reach: its prompt, max_tokens and a verify window, within the context and the pool
++    /// (a slot's last page can lie past a pool of exactly the context; sharedFits stops a stream that gets there).
++    fn promised(self: *const Lanes, s: *const lanes.Stream) usize {
++        const reach = @min(self.x.e.capacity, s.prompt().len + s.max_new + max_rows) + engine.window_rows;
++        return @min(reach, self.x.e.st.?.pool_pages * fw.page_tokens);
++    }
++
++    /// Whether the paged pool holds this stream to its max_tokens beside every other stream's promise: one that does
++    /// not waits in the queue, so no running stream's step ever finds the pool empty.
++    fn room(self: *const Lanes, s: *const lanes.Stream, slot: u32, fresh: bool) bool {
++        const st = &self.x.e.st.?;
++        if (st.pool_pages == 0) return true;
++        var missing = st.pagesMissing(slot, self.promised(s), fresh);
++        var it = self.lanes.iterator();
++        while (it.next()) |kv| {
++            if (kv.value_ptr.slot != slot) missing += st.pagesMissing(kv.value_ptr.slot, self.promised(kv.key_ptr.*), false);
++        }
++        return missing <= st.pagesSpare(slot) + if (fresh) st.pagesHeld(slot) else 0;
+     }
+ 
+     /// The stream's kept state, where its pass starts (null: none, off the grid, another slot's, or overwritten).
+diff --git a/zig/src/families/inkling2/pool_room_test.zig b/zig/src/families/inkling2/pool_room_test.zig
+new file mode 100644
+index 0000000..ef4ad88
+--- /dev/null
++++ b/zig/src/families/inkling2/pool_room_test.zig
+@@ -0,0 +1,107 @@
++//! The paged global pool's room, asked before a step goes out (State.pagesFit), against what ensurePages then does.
++const std = @import("std");
++const fw = @import("forward.zig");
++
++const page = fw.page_tokens;
++
++/// The prompt cache as ensurePages sees it: inactive slots it empties.
++const Kept = struct {
++    emptied: usize = 0,
++    pub fn overwrite(k: *Kept, _: usize, _: usize) void {
++        k.emptied += 1;
++    }
++};
++
++const Pool = struct {
++    table: [4 * 8]i32 = undefined,
++    free: [16]bool = undefined,
++    active: [4]bool = undefined,
++
++    /// `slots` slots of up to 8 pages over a pool of `pages`; each page goes to a random slot, or stays free.
++    fn state(p: *Pool, r: std.Random, slots: usize, pages: usize) fw.State {
++        var st: fw.State = .{ .gpa = std.testing.allocator, .slots = slots, .pool_pages = pages, .max_pages = 8 };
++        st.page_table_host = p.table[0 .. slots * 8];
++        st.page_free = p.free[0..pages];
++        st.slot_active = p.active[0..slots];
++        @memset(st.page_table_host, -1);
++        @memset(st.page_free, true);
++        st.free_pages = pages;
++        for (st.slot_active) |*a| a.* = r.boolean();
++        for (0..pages) |phys| {
++            const owner = r.uintLessThan(usize, slots + 1);
++            if (owner == slots) continue;
++            const row = st.page_table_host[owner * 8 ..][0..8];
++            const at = r.uintLessThan(usize, 8);
++            if (row[at] >= 0) continue;
++            row[at] = @intCast(phys);
++            st.page_free[phys] = false;
++            st.free_pages -= 1;
++        }
++        return st;
++    }
++};
++
++test "pool: pagesFit says what ensurePages does, for any slots, holes, inactive owners and passes from 0" {
++    var prng = std.Random.DefaultPrng.init(0x1d2c);
++    const r = prng.random();
++    var fits: usize = 0;
++    for (0..20000) |_| {
++        var p: Pool = .{};
++        const slots = 1 + r.uintLessThan(usize, 4);
++        var st = p.state(r, slots, 4 + r.uintLessThan(usize, 13));
++        const slot = r.uintLessThan(usize, slots);
++        const tokens = r.uintLessThan(usize, 9 * page);
++        const fresh = r.boolean();
++        const said = st.pagesFit(slot, tokens, fresh);
++        if (fresh) { // prefillChunk from 0: clearSlot first
++            st.freeSlotPages(slot);
++            st.slot_active[slot] = true;
++        }
++        var kept: Kept = .{};
++        const done = if (st.ensurePages(slot, tokens, &kept)) |_| true else |_| false;
++        try std.testing.expectEqual(done, said);
++        fits += @intFromBool(said);
++    }
++    try std.testing.expect(fits > 2000 and fits < 18000); // both answers came up
++}
++
++test "pool: a shared verify's pages, summed over its streams (Engine.sharedFits), say what their ensurePages do" {
++    var prng = std.Random.DefaultPrng.init(0x5a7e);
++    const r = prng.random();
++    var fits: usize = 0;
++    for (0..20000) |_| {
++        var p: Pool = .{};
++        const slots = 2 + r.uintLessThan(usize, 3);
++        var st = p.state(r, slots, 4 + r.uintLessThan(usize, 13));
++        const a = r.uintLessThan(usize, slots);
++        const b = (a + 1 + r.uintLessThan(usize, slots - 1)) % slots;
++        st.slot_active[a] = true; // a verify's streams are running
++        st.slot_active[b] = true;
++        const ta = r.uintLessThan(usize, 9 * page);
++        const tb = r.uintLessThan(usize, 9 * page);
++        const said = st.pagesMissing(a, ta, false) + st.pagesMissing(b, tb, false) <= st.pagesSpare(a);
++        var kept: Kept = .{};
++        const done = if (st.ensurePages(a, ta, &kept)) |_| (if (st.ensurePages(b, tb, &kept)) |_| true else |_| false) else |_| false;
++        try std.testing.expectEqual(done, said);
++        fits += @intFromBool(said);
++    }
++    try std.testing.expect(fits > 2000 and fits < 18000);
++}
++
++test "pool: two long streams on one pool, the night it stopped: the second is told before any rank runs it" {
++    var table: [2 * 513]i32 = @splat(-1);
++    var free: [512]bool = @splat(true);
++    var active = [_]bool{ true, false };
++    var st: fw.State = .{ .gpa = std.testing.allocator, .slots = 2, .pool_pages = 512, .max_pages = 513 };
++    st.page_table_host = &table;
++    st.page_free = &free;
++    st.slot_active = &active;
++    st.free_pages = 512;
++    var kept: Kept = .{};
++    try st.ensurePages(0, 386_689 + 8, &kept); // slot 0 decodes at 386,689 tokens
++    try std.testing.expect(!st.pagesFit(1, 385_461 + 8, true)); // a second prompt of 385,461 does not fit
++    try std.testing.expect(st.pagesFit(1, 100_000, true)); // a short one does, beside it
++    try std.testing.expectError(error.ContextFull, st.ensurePages(1, 385_461 + 8, &kept));
++    active[0] = false; // once slot 0's stream ends, its pages (a kept state) come back
++    try std.testing.expect(st.pagesFit(1, 385_461 + 8, true));
++}

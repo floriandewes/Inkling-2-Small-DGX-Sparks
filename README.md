@@ -109,6 +109,12 @@ Measured via [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on `Inkling-2-
 - Any one stream can use up to **524,288 tokens** (512K), half the pool.
 - Four streams share the 1M pool. When all four are busy, each holds about 256K tokens on average; a long stream can use more while the others use less.
 - Pages are taken as a stream grows and freed when it ends, so short requests take up only the pages they fill.
+- A stream starts only when the pool holds its prompt and `max_tokens` beside what the running streams may still
+  take (patch `0091`). One that does not fit waits at the head of the queue until a stream ends
+  (`requests_requeued_total` in `/metrics`). Without this check, two long conversations could fill the pool in
+  mid-step, and with TP=2 that stopped both ranks: `rank 0: rank 1 stopped (ContextFull); this rank stops too`.
+  `tools/pool_room_check.py` shows it on a server started with a small pool
+  (`TF_INKLING2_GLOBAL_POOL_TOKENS=16384 CONTEXT=16384 PARALLEL=2`).
 
 Only the 8 full-attention layers keep KV for the whole context in the pool. The 40 sliding-window layers keep only the last 1,024 tokens of each stream. With `DRAFTS=1`, the DSpark drafter has its own FP8 KV pool of the same size (1,048,576 tokens, 1.03 GiB).
 
@@ -160,6 +166,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `KV_DTYPE` | `int4` | KV cache format: `int4`, `fp8`, or `bf16` |
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
+| `VISION_MAX_IMAGES` | *(engine default: `4`)* | Max images / PDF pages per request (`--vision-max-images`; raise if a client hits `400 a request may hold at most 4 images`) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
 
@@ -180,6 +187,13 @@ All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
 - **Patches `0086`–`0089`**: Paged global KV pool admission accounting (charge fixed pool once regardless of `PARALLEL`), grammar-constrained structured output on CUDA (`first_masked` + masked `verifyShared` for `response_format: json_schema`/`json_object` and `tool_choice: required`/named), prompt-cache lookup error logging in `lane_stream.kept()`, and prompt-cache resume/keep support for image-bearing conversations.
 - **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
+
+### Community Contributors
+
+- **[vincenzopalazzo](https://github.com/vincenzopalazzo)** — unique per-request Inkling 2 tool-call IDs (patch `0090`, porting `ashhart/TensorFold` `5ad66fda`).
+- **[hashd1ve](https://github.com/hashd1ve)** — chat-template tool-result header fix (`model/chat_template.jinja`) and paged global KV pool pre-step room checks & admission gating (patch `0091`, `tools/pool_room_check.py`).
+- **[ZReich](https://github.com/ZReich)** — opt-in FREE-RIDE-MOE singleton-tail expert pruning (patch `0092`) and Patch `0063` DSpark Q4 FP32 `reduced()` OOB fix (patch `0093`).
+- **[volfco](https://github.com/volfco)** — DSpark depth-policy improvements: plain-wait, shared zero-grant probe, and shared unlatch (patches `0107`–`0109`).
 
 ### Upstream Projects & Acknowledgements
 
