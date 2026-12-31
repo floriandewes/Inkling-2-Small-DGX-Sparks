@@ -1,7 +1,8 @@
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index f531bbe..d3c8447 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
-@@ -545,7 +545,8 @@
+@@ -564,9 +564,10 @@ pub const Engine = struct {
          var at = start;
          var n: usize = 0;
          while (at < end) : (at += n) {
@@ -13,3 +14,5 @@ diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/en
 +            // other request was told the ranks were busy.
 +            n = @min(end - at, most);
              const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+             var g = f;
+             g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make

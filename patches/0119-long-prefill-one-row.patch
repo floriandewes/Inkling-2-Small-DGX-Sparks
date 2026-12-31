@@ -1,7 +1,8 @@
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 5d1b7e7..673a722 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
-@@ -541,7 +541,9 @@
+@@ -560,7 +560,9 @@ pub const Engine = struct {
          var at = start;
          var n: usize = 0;
          while (at < end) : (at += n) {
@@ -12,7 +13,7 @@ diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/en
              const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
              var g = f;
              g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
-@@ -554,6 +556,10 @@
+@@ -573,6 +575,10 @@ pub const Engine = struct {
              };
              e.stream.synchronize() catch |err| {
                  std.log.err("prefill sync at token {d} rows {d} failed", .{ at, n });

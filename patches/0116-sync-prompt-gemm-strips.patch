@@ -1,7 +1,8 @@
 diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index a084e60..4c997bb 100644
 --- a/zig/src/families/inkling2/forward.zig
 +++ b/zig/src/families/inkling2/forward.zig
-@@ -98,6 +98,12 @@
+@@ -98,6 +98,12 @@ pub const Bf16Prompt = struct {
                  std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
                  return err;
              };
@@ -14,7 +15,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
          }
      }
  };
-@@ -1121,7 +1127,7 @@
+@@ -1179,7 +1185,7 @@ pub const Forward = struct {
                  try de.decode(s, ew, x, .bf16, rows, y, dt);
              },
              .bf16 => |bw| {
@@ -23,7 +24,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
                  if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
                      // a decode call's rows in launches of at most 16: each row's sums are the same at any count
                      const ob: usize = if (dt == .bf16) 2 else 4;
-@@ -1136,12 +1142,11 @@
+@@ -1194,12 +1200,11 @@ pub const Forward = struct {
              },
              .q8 => |q| {
                  if (dt == .f16) return error.Inkling2Fp8Rows;

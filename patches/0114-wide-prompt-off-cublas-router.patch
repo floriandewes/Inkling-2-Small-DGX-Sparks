@@ -1,32 +1,8 @@
-diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
---- a/zig/src/families/inkling2/forward.zig
-+++ b/zig/src/families/inkling2/forward.zig
-@@ -94,7 +94,10 @@
-         while (r < rows) : (r += tile) {
-             const m = @min(tile, rows - r);
-             const lin = try p.plan(m, w.n, w.k, dt);
--            try lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle);
-+            lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle) catch |err| {
-+                std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
-+                return err;
-+            };
-         }
-     }
- };
-@@ -1408,9 +1411,6 @@
-             try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
-             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
-                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
--            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
--                try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
--                try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
-             } else {
-                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
-                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
 diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 0ad55ad..a708d94 100644
 --- a/zig/src/families/inkling2/dspark.zig
 +++ b/zig/src/families/inkling2/dspark.zig
-@@ -1126,17 +1126,25 @@
+@@ -1139,17 +1139,25 @@ pub const Drafter = struct {
          return calib_table[calib_table.len - 1][1];
      }
  
@@ -62,3 +38,29 @@ diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/ds
          }
          if (w.ptr == 0) return error.DSparkNoBf16Weight;
          if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 758962f..7ae6806 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -94,7 +94,10 @@ pub const Bf16Prompt = struct {
+         while (r < rows) : (r += tile) {
+             const m = @min(tile, rows - r);
+             const lin = try p.plan(m, w.n, w.k, dt);
+-            try lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle);
++            lin.run(x + r * w.k * 2, w.ptr, y + r * w.n * yb, p.ws.ptr, p.ws.len, s.handle) catch |err| {
++                std.log.err("prompt GEMM m={d} n={d} k={d} at row {d} of {d}", .{ m, w.n, w.k, r, rows });
++                return err;
++            };
+         }
+     }
+ };
+@@ -1466,9 +1469,6 @@ pub const Forward = struct {
+             try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+-            } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+-                try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
+-                try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             } else {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);

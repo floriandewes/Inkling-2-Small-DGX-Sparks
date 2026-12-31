@@ -127,7 +127,7 @@ index 38b57f8..9875e3d 100644
  
      /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
 diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
-index b5c4bf1..7e9dce4 100644
+index b3b1bf8..ecff276 100644
 --- a/zig/src/core/lanes/drafted.zig
 +++ b/zig/src/core/lanes/drafted.zig
 @@ -50,7 +50,7 @@ pub const Drafted = struct {
@@ -139,7 +139,7 @@ index b5c4bf1..7e9dce4 100644
      const planned_vtable: be.Backend.VTable = blk: {
          var v = legacy_vtable;
          v.proposal_draft = draft;
-@@ -152,6 +152,19 @@ pub const Drafted = struct {
+@@ -155,6 +155,19 @@ pub const Drafted = struct {
          x.drafter.vtable.clear_proposals.?(x.drafter.ptr, s);
      }
  
@@ -172,10 +172,10 @@ index 9f55dc1..1e620b5 100644
      var r: Record = .{ .kind = id_kind, .rank = @intCast(my_rank) };
      const at = part * id_part;
 diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
-index 979f802..d40fddd 100644
+index 0b1538f..0ad55ad 100644
 --- a/zig/src/families/inkling2/dspark.zig
 +++ b/zig/src/families/inkling2/dspark.zig
-@@ -526,7 +526,7 @@ pub const Drafter = struct {
+@@ -528,7 +528,7 @@ pub const Drafter = struct {
          };
          errdefer x.deinit();
          if (split) |sp| if (!try agree(sp, e, true)) return error.DSparkPeerFailed;
@@ -185,7 +185,7 @@ index 979f802..d40fddd 100644
      }
  
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
-index 3965828..a1df371 100644
+index 708752f..36907fa 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
 @@ -109,6 +109,14 @@ pub const Engine = struct {
@@ -250,7 +250,7 @@ index 3965828..a1df371 100644
          errdefer e.w.deinit();
          const lp = e.m.launches;
          const mib = 1 << 20;
-@@ -161,7 +201,7 @@ pub const Engine = struct {
+@@ -162,7 +202,7 @@ pub const Engine = struct {
          e.hist_buf = try cuda.DeviceBuffer.alloc(d, @as(usize, c.layers) * e.hist.layerBytes());
          errdefer e.hist_buf.free();
          e.hist.base = e.hist_buf.ptr;
@@ -259,7 +259,7 @@ index 3965828..a1df371 100644
              e.m.moe_modelopt = try modelopt.Kernels.load(d, if (o.sms > 0) o.sms else 48);
              if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_TC", false)) {
                  if (e.m.moe_modelopt.?.loadTc(d)) {
-@@ -178,23 +218,23 @@ pub const Engine = struct {
+@@ -179,23 +219,23 @@ pub const Engine = struct {
                  std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
              }
              if (e.w.head_fp8) std.log.info("inkling2: TF_INKLING2_HEAD_FP8=1, the head's rows are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
@@ -287,7 +287,7 @@ index 3965828..a1df371 100644
          errdefer if (e.tower) |t| t.deinit();
          e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(shared_rows));
          errdefer e.picks.free();
-@@ -206,39 +246,96 @@ pub const Engine = struct {
+@@ -207,39 +247,96 @@ pub const Engine = struct {
          errdefer gpa.free(e.spans);
          const u = e.w.units();
          for (e.spans, 0..) |*sp, q| sp.* = (try shard.Share.ofUnits(&e.c, e.w.padded_vocab, u[0], u[1], q, world)).vocab;
@@ -390,7 +390,7 @@ index 3965828..a1df371 100644
          const gpa = e.gpa;
          gpa.destroy(e);
      }
-@@ -273,6 +370,10 @@ pub const Engine = struct {
+@@ -274,6 +371,10 @@ pub const Engine = struct {
  
      /// Every slot's caches for `slots` streams, made once (the host's admission decides how many).
      pub fn reserve(e: *Engine, slots: usize) !void {
@@ -401,7 +401,7 @@ index 3965828..a1df371 100644
          if (e.st != null) return if (e.seqs.len == slots) {} else error.Inkling2Reserved;
          e.st = try fw.State.init(e.gpa, e.d, &e.c, e.shape_d, slots);
          errdefer {
-@@ -284,6 +385,7 @@ pub const Engine = struct {
+@@ -285,6 +386,7 @@ pub const Engine = struct {
          @memset(e.seqs, .{});
          e.prompt_logits = try cuda.DeviceBuffer.alloc(e.d, slots * e.w.share.vocab.len() * 4);
          try e.makeRollback(slots);
@@ -409,7 +409,7 @@ index 3965828..a1df371 100644
      }
  
      /// Every (layer, site)'s rewind entry, each slot's backup, and the slots' cut and held records.
-@@ -325,6 +427,7 @@ pub const Engine = struct {
+@@ -326,6 +428,7 @@ pub const Engine = struct {
          e.tap_form = .{ .buf = 0, .prenorm48 = try env.read(bool, "TF_INKLING2_TAP48_PRENORM", false), .shift = try env.read(bool, "TF_INKLING2_TAP_SHIFT", false) };
          std.log.info("inkling2: DSpark taps: layers 5..41 {s}, tap 48 {s}", .{ if (e.tap_form.shift) "outputs" else "inputs", if (e.tap_form.prenorm48) "before the final norm" else "the final normed row" });
          e.taps_on = true;
@@ -417,7 +417,7 @@ index 3965828..a1df371 100644
      }
  
      /// Rows [row, row + n) of the last call's taps (`src`) as the slot's own rows at positions [at, at + n).
-@@ -728,6 +831,7 @@ pub const Engine = struct {
+@@ -750,6 +853,7 @@ pub const Engine = struct {
  
      /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
      pub fn stateBytes(e: *const Engine) u64 {
@@ -425,7 +425,7 @@ index 3965828..a1df371 100644
          return kept.bytes(&e.c, &e.st.?, e.convBytes());
      }
  
-@@ -801,6 +905,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
+@@ -823,6 +927,24 @@ pub fn tailAt(pass_rows: usize, at: usize, marks: []const u32, len: usize) usize
      return if (rest < @import("experts.zig").prompt_from) prompt_rows else n;
  }
  
@@ -451,7 +451,7 @@ index 3965828..a1df371 100644
      const from = @import("experts.zig").prompt_from;
      try std.testing.expectEqual(@as(usize, 4096), tailAt(4096, 0, &.{}, 4096 + from));
 diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
-index 3daad7f..f4cdff5 100644
+index 0870c76..2be2bde 100644
 --- a/zig/src/families/inkling2/follow.zig
 +++ b/zig/src/families/inkling2/follow.zig
 @@ -11,7 +11,7 @@ const pictures = @import("pictures.zig");
@@ -494,7 +494,7 @@ index 3daad7f..f4cdff5 100644
      /// No stream is left: the other ranks sleep on their lines until the next step instead of spinning in NCCL.
      pub fn idle(x: *Leader) !void {
          const l = x.link orelse return;
-@@ -342,6 +366,7 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
+@@ -345,6 +369,7 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
  
  /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
  pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
@@ -502,7 +502,7 @@ index 3daad7f..f4cdff5 100644
      cuda.tp_watch.sleep(e.io);
      while (true) {
          const step = try link.receive();
-@@ -393,6 +418,19 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+@@ -396,6 +421,19 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
                  while (i + 1 < step.ids.len) : (i += 2) e.dropState(@as(u64, step.ids[i]) | @as(u64, step.ids[i + 1]) << 32);
              },
              .draft => try draftStep(e, ctx, h, step.ids),
@@ -523,7 +523,7 @@ index 3daad7f..f4cdff5 100644
              .end => return cuda.tp_watch.ended(),
          }
 diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
-index 7605535..f708a5e 100644
+index e25dbe5..61cea21 100644
 --- a/zig/src/families/inkling2/lanes.zig
 +++ b/zig/src/families/inkling2/lanes.zig
 @@ -45,6 +45,7 @@ pub const Lanes = struct {

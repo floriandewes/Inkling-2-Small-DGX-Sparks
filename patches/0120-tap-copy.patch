@@ -1,6 +1,8 @@
---- a/zig/src/families/inkling2/engine.zig	2026-12-09 16:34:39.512465954 +0100
-+++ b/zig/src/families/inkling2/engine.zig	2026-12-09 20:08:22.719752974 +0100
-@@ -417,7 +417,11 @@
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 673a722..f531bbe 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -418,7 +418,11 @@ pub const Engine = struct {
      pub fn prepareTaps(e: *Engine) !void {
          if (e.taps_on) return;
          const rb = fw.tapRowBytes(&e.c);
@@ -13,7 +15,7 @@
          e.taps_d = try cuda.DeviceBuffer.alloc(e.d, shared_rows * rb);
          if (e.st != null) e.held = try cuda.DeviceBuffer.alloc(e.d, e.seqs.len * window_rows * rb);
          e.graphs.deinit(); // a graph captured before the taps holds none of their launches
-@@ -548,7 +552,7 @@
+@@ -567,7 +571,7 @@ pub const Engine = struct {
              var g = f;
              g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
              if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
@@ -22,9 +24,11 @@
              e.gen += 1;
              g.run(st, &item) catch |err| {
                  std.log.err("prefill call at token {d} rows {d} failed", .{ at, n });
---- a/zig/src/families/inkling2/forward.zig	2026-12-09 12:01:31.123033543 +0100
-+++ b/zig/src/families/inkling2/forward.zig	2026-12-09 20:08:22.719423727 +0100
-@@ -273,7 +273,7 @@
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 1820fdd..819dd56 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -273,7 +273,7 @@ pub fn tapRowBytes(c: *const cfg.Config) usize {
  }
  
  /// Where a call writes its rows' taps: bf16 [rows][taps][hidden] from row `row0` of `buf`.
@@ -33,7 +37,7 @@
  
  /// The tap a layer's input rows fill (null: none): tap j is layer tap_layers[j]'s input, or its output (`shift`).
  fn tapAt(t: Taps, i: usize) ?usize {
-@@ -1150,9 +1150,14 @@
+@@ -1208,9 +1208,14 @@ pub const Forward = struct {
      /// Rows [0, n) of bf16 [n][hidden] `src` as tap `j` of the call's taps.
      fn tap(f: Forward, t: Taps, src: u64, n: usize, j: usize) !void {
          const h: usize = f.w.config.hidden;

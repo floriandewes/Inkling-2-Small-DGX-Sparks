@@ -1,6 +1,6 @@
 # Inkling-2-Small rank park and the prefill fixes
 
-This file is the park, startup, and prefill-crash behavior on `main` of this checkout. Park behavior follows `patches/0090-rank-park.patch`, `scripts/park-peers.sh`, `scripts/config.sh`, and `start.sh`. Prefill behavior follows the patches and commits named below. Nothing here was measured by restarting a container for this document.
+This file is the park, startup, and prefill-crash behavior on `main` of this checkout. Park behavior follows `patches/0110-rank-park.patch`, `patches/0123-rank-park-metrics.patch`, `scripts/park-peers.sh`, `scripts/config.sh`, and `start.sh`. Prefill behavior follows the patches and commits named below. After merging upstream patches `0090`–`0094` and `0107`–`0109`, the fork's own series was renumbered `0110`–`0123` so `patches/*.patch` still apply in Dockerfile glob order. Nothing here was measured by restarting a container for this document.
 
 Ranks in the park map are spark-sgta (rank 0) and spark-s0 (rank 1). `TF_PARK_RANK_NODES` defaults to `0=spark-sgta,1=spark-s0`. `TF_PARK_NODES` defaults to `spark-sgta,spark-s0`. `scripts/config.sh` defaults `PORT` to `8889`. `start.sh` says a TP=2 start uses spark1 and spark2 and does not touch spark3 or spark4. `TP` is 2 or 4.
 
@@ -16,11 +16,12 @@ Ranks in the park map are spark-sgta (rank 0) and spark-s0 (rank 1). `TF_PARK_RA
 | `6801172` | park a resident idle recipe before this one loads weights. |
 | `36dd068` | let the smoke test wait out the first parked weight load. |
 
-`fa62174`, `da4ad20`, and `c3483ec` only edit `patches/0090-rank-park.patch`.
+`fa62174`, `da4ad20`, and `c3483ec` only edit `patches/0110-rank-park.patch` (formerly `0090-rank-park.patch`).
 
 ## Where the park code lives
 
-- `patches/0090-rank-park.patch` adds the server park API and engine `shed` / `boot` / `restore`. The empty-holder fallback inside that patch's `holderName` is the string `glm`. `scripts/config.sh` still exports `TF_PARK_HOLDER` default `inkling`, so a start that sources config does not hit that fallback.
+- `patches/0110-rank-park.patch` adds the server park API and engine `shed` / `boot` / `restore`. The empty-holder fallback inside that patch's `holderName` is the string `glm`. `scripts/config.sh` still exports `TF_PARK_HOLDER` default `inkling`, so a start that sources config does not hit that fallback.
+- `patches/0123-rank-park-metrics.patch` appends unauthenticated `tensorfold:parked` and `tensorfold:resident_mask` gauges to `GET /metrics` and `GET /v1/metrics`, and adds `"parked"` plus a masked `resident_mask` to `/admin/resident` and `/admin/park`.
 - `scripts/config.sh` exports `TF_PARK_*`, the reserve, and `WEIGHTS_GIB`.
 - `scripts/park-peers.sh` is the start-time handshake. The same file is in the GLM and DeepSeek checkouts.
 - `start.sh` calls `park_peers` after the port check and worker weight prep, and before the MemAvailable check.
@@ -46,25 +47,37 @@ The memory gate in `start.sh` is integer GiB of `MemAvailable` on rank 0 (`awk` 
 
 ## Admin API
 
-From `patches/0090-rank-park.patch`, same routes as the other two recipes:
+From `patches/0110-rank-park.patch` and `patches/0123-rank-park-metrics.patch`, same routes as the other two recipes:
 
 | Method | Path | Behavior |
 | --- | --- | --- |
-| GET | `/admin/resident` | `resident_mask`, `generating`, `lock` |
+| GET | `/admin/resident` | `resident_mask`, `parked`, `generating`, `lock` |
 | POST | `/admin/park` | Shed named nodes. |
 | POST | `/admin/unpark` | Reload named nodes. |
 | POST | `/admin/lock` | Acquire the holder lock. |
 | POST | `/admin/unlock` | Release it. |
+| GET | `/metrics` and `/v1/metrics` | Unauthenticated Prometheus text, including park gauges even while parked. |
 
 Empty `TF_PARK_TOKEN`: `404` `unknown path`. Bad or missing bearer token: `401` `park token required`.
 
-`GET /admin/resident` body: `{"resident_mask":N,"generating":N,"lock":true|false}`.
+`GET /admin/resident` body: `{"resident_mask":N,"parked":true|false,"generating":N,"lock":true|false}`. `resident_mask` is masked to the configured ranks (`raw & need`), so a parked recipe reports `0` rather than leftover high bits.
 
 `POST /admin/park` parses the first JSON string array as node names and maps them with `TF_PARK_RANK_NODES`. No nodes array: `400`. Unknown node: `400`. Bad map: `500`.
 
 If `generating` is not 0, or `prepare` already holds an admit, or another holder has the lock, the handler sends `503`, `Retry-After: 5`, and `{"error":{"message":"the sparks are busy; retry","type":"server_error"}}`. It does not shed. The same holder may nest. A lock older than four hours is stale.
 
-Success body: `{"ok":true,"mask":N,"resident_mask":N,"mem_available":N}` (`mem_available` is bytes from `MemAvailable`). A failed `runPark` is `500`; the process stays up.
+Success body: `{"ok":true,"mask":N,"resident_mask":N,"parked":true|false,"mem_available":N}` (`mem_available` is bytes from `MemAvailable`). A failed `runPark` is `500`; the process stays up.
+
+`GET /metrics` and `GET /v1/metrics` stay `200` while parked and end with:
+
+```
+# HELP tensorfold:parked 1 when model weights are parked (shed from GPU), 0 when resident.
+# TYPE tensorfold:parked gauge
+tensorfold:parked 0
+# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).
+# TYPE tensorfold:resident_mask gauge
+tensorfold:resident_mask 1
+```
 
 ## How start parks a resident idle peer
 
@@ -114,21 +127,21 @@ These are the prefill changes after the rank-park work. `most` in `prefillChunk`
 
 | Commit | Subject | Patch |
 | --- | --- | --- |
-| `e8a08e5` | keep one K order in prompt GEMMs so a long prefill cannot lose the CUDA context. | `0091-cublaslt-one-k-order.patch` |
-| `8f2a42d` | name the one-K log counter so it does not shadow the heuristic count. | follows `0091` |
-| `91c00be` | keep a wide prompt off cuBLASLt so the CUDA context survives it. | `0092-wide-prompt-off-cublas.patch` |
-| `76adde5` | tile a wide prompt GEMM into 16-row strips so cuBLASLt cannot drop the context. | `0093-tile-prompt-gemm.patch` |
-| `4001ffb` | keep a wide prompt's router and drafter off cuBLASLt so the prefill cannot drop the context. | `0094-wide-prompt-off-cublas-router.patch` |
-| `498ddad` | run a tall prompt's projections as 16-row decode strips so cuBLASLt is not launched twice. | `0095-tall-prompt-q8-strips.patch` |
-| `4a35446` | finish each 16-row prompt GEMM before the next strip reuses its workspace. | `0096-sync-prompt-gemm-strips.patch` |
-| `726ce38` | prefill a long prompt in 16-row calls so the K/V GEMM cannot drop the context. | `0097-prefill-16-rows.patch` |
-| `8dd16c5` | keep a long drafter absorb off cuBLASLt and name the prefill call that faults. | `0098-name-prefill-fault.patch` |
-| `ddcaf06` | prefill tokens past 2048 one row at a time. | `0099-long-prefill-one-row.patch` |
-| `0a05d1b` | Size the prompt tap buffer for a 4096-row pass on a parked boot. | `0101-tap-copy.patch` |
-| `0dd3cea` | Prefill long prompts in 16-row steps again. | `0102-prefill-sixteen-rows.patch` |
+| `e8a08e5` | keep one K order in prompt GEMMs so a long prefill cannot lose the CUDA context. | `0111-cublaslt-one-k-order.patch` |
+| `8f2a42d` | name the one-K log counter so it does not shadow the heuristic count. | follows `0111` |
+| `91c00be` | keep a wide prompt off cuBLASLt so the CUDA context survives it. | `0112-wide-prompt-off-cublas.patch` |
+| `76adde5` | tile a wide prompt GEMM into 16-row strips so cuBLASLt cannot drop the context. | `0113-tile-prompt-gemm.patch` |
+| `4001ffb` | keep a wide prompt's router and drafter off cuBLASLt so the prefill cannot drop the context. | `0114-wide-prompt-off-cublas-router.patch` |
+| `498ddad` | run a tall prompt's projections as 16-row decode strips so cuBLASLt is not launched twice. | `0115-tall-prompt-q8-strips.patch` |
+| `4a35446` | finish each 16-row prompt GEMM before the next strip reuses its workspace. | `0116-sync-prompt-gemm-strips.patch` |
+| `726ce38` | prefill a long prompt in 16-row calls so the K/V GEMM cannot drop the context. | `0117-prefill-16-rows.patch` |
+| `8dd16c5` | keep a long drafter absorb off cuBLASLt and name the prefill call that faults. | `0118-name-prefill-fault.patch` |
+| `ddcaf06` | prefill tokens past 2048 one row at a time. | `0119-long-prefill-one-row.patch` |
+| `0a05d1b` | Size the prompt tap buffer for a 4096-row pass on a parked boot. | `0120-tap-copy.patch` |
+| `0dd3cea` | Prefill long prompts in 16-row steps again. | `0121-prefill-sixteen-rows.patch` |
 
-`0099` replaced the step inside `prefillChunk` with `n = if (at >= 2048) 1 else @min(end - at, most)`. The comment in that patch says a 16-row call completed tokens 0..2988 and then the synchronize at token 2989 was an illegal address. One row was the call a short prompt already finished on. The same patch logs the page-table row when that synchronize fails.
+`0119` (formerly `0099`) replaced the step inside `prefillChunk` with `n = if (at >= 2048) 1 else @min(end - at, most)`. The comment in that patch says a 16-row call completed tokens 0..2988 and then the synchronize at token 2989 was an illegal address. One row was the call a short prompt already finished on. The same patch logs the page-table row when that synchronize fails.
 
-`0101` is the tap-buffer change, not a memcpy replacement of the tap kernel. `prepareTaps` used to allocate `e.pass_rows * tapRowBytes`. On a parked boot the drafter opens before `materialize` sets `pass_rows`, and the default is `prompt_rows` (2048). The patch comment says a 4096-row pass then stores past that buffer (illegal address, and the other rank stays at 100%). While `e.shell` is still true it allocates `wide_rows` instead, which that comment calls the 4096-row pass. After the shell is gone it uses `e.pass_rows`. The prompt tap descriptor passed into the forward sets `cap` to `taps_p.len`. `tap` in `forward.zig` returns `error.Inkling2Rows` and logs `tap OOB` when `cap` is set and `(row0 + n) * row_bytes` is past `cap`. `row_bytes` is `tap_layers.len * hidden * 2`. Decode taps leave `cap` at 0, so that check does not run for them.
+`0120` (formerly `0101`) is the tap-buffer change, not a memcpy replacement of the tap kernel. `prepareTaps` used to allocate `e.pass_rows * tapRowBytes`. On a parked boot the drafter opens before `materialize` sets `pass_rows`, and the default is `prompt_rows` (2048). The patch comment says a 4096-row pass then stores past that buffer (illegal address, and the other rank stays at 100%). While `e.shell` is still true it allocates `wide_rows` instead, which that comment calls the 4096-row pass. After the shell is gone it uses `e.pass_rows`. The prompt tap descriptor passed into the forward sets `cap` to `taps_p.len`. `tap` in `forward.zig` returns `error.Inkling2Rows` and logs `tap OOB` when `cap` is set and `(row0 + n) * row_bytes` is past `cap`. `row_bytes` is `tap_layers.len * hidden * 2`. Decode taps leave `cap` at 0, so that check does not run for them.
 
-`0102` puts the step back to `n = @min(end - at, most)`. It does not raise the `most = @min(most, 16)` cap. The patch comment says one row past 2048 left a long prompt in prefill for many minutes with no token, and every other request was told the ranks were busy. That busy answer is the chat `503` from `rank_park.prepare` while `generating` is not 0.
+`0121` (formerly `0102`) puts the step back to `n = @min(end - at, most)`. It does not raise the `most = @min(most, 16)` cap. The patch comment says one row past 2048 left a long prompt in prefill for many minutes with no token, and every other request was told the ranks were busy. That busy answer is the chat `503` from `rank_park.prepare` while `generating` is not 0.

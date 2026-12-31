@@ -1,7 +1,21 @@
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 27626a6..0ad55ad 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1152,7 +1152,7 @@ pub const Drafter = struct {
+             return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
+         }
+         if (w.ptr == 0) return error.DSparkNoBf16Weight;
+-        if (rows >= 16 and rows < 128) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
++        if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
+         try ops.rowdot(x.ops_k, x.s, in, w.ptr, out, rows, w.n, w.k, out_bf16, false);
+     }
+ 
 diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 1b68931..758962f 100644
 --- a/zig/src/families/inkling2/forward.zig
 +++ b/zig/src/families/inkling2/forward.zig
-@@ -84,9 +84,18 @@
+@@ -84,9 +84,18 @@ pub const Bf16Prompt = struct {
      }
  
      pub fn run(p: *Bf16Prompt, s: cuda.Stream, w: weights.Bf16Linear, x: u64, rows: usize, y: u64, out_f32: bool) !void {
@@ -22,7 +36,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
      }
  };
  
-@@ -1109,7 +1118,7 @@
+@@ -1167,7 +1176,7 @@ pub const Forward = struct {
                  try de.decode(s, ew, x, .bf16, rows, y, dt);
              },
              .bf16 => |bw| {
@@ -31,7 +45,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
                  if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
                      // a decode call's rows in launches of at most 16: each row's sums are the same at any count
                      const ob: usize = if (dt == .bf16) 2 else 4;
-@@ -1125,7 +1134,7 @@
+@@ -1183,7 +1192,7 @@ pub const Forward = struct {
              .q8 => |q| {
                  if (dt == .f16) return error.Inkling2Fp8Rows;
                  // prompt rows on cuBLASLt (the main stream): the layer's bf16 expansion, made a layer ahead
@@ -40,7 +54,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
                  // decode rows and short calls: 8-bit rows in launches of at most 32 (q8_tc) or 16 (scalar)
                  const ob: usize = if (dt == .bf16) 2 else 4;
                  const chunk_max: usize = if (f.m.ops.q8_tc) ops.q8_tc_rows_max else ops.fp8_rows_max;
-@@ -1238,9 +1247,9 @@
+@@ -1296,9 +1305,9 @@ pub const Forward = struct {
          const hd: usize = c.head_dim;
          const kvw = f.shape.kv * hd;
          // TF_INKLING2_DENSE_FP8 prompt GEMMs: layer 0's expansion now, each next layer's beside the one before
@@ -53,7 +67,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
          const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
          if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
          for (f.w.layers, 0..) |*l, i| {
-@@ -1399,7 +1408,7 @@
+@@ -1457,7 +1466,7 @@ pub const Forward = struct {
              try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
              if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
                  try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
@@ -62,15 +76,3 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
                  try f.m.bf16_gemm.?.run(s, .{ .ptr = l.router, .n = @intCast(c.experts), .k = @intCast(h) }, b.normed, n, b.scores, true);
                  try ops.topkSig(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
              } else {
-diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
---- a/zig/src/families/inkling2/dspark.zig
-+++ b/zig/src/families/inkling2/dspark.zig
-@@ -1139,7 +1139,7 @@
-             return go(x.k.mm8[@intFromBool(rows > 16)], x.s, .{ .x = @intCast((w.n + 31) / 32) }, 256, &a);
-         }
-         if (w.ptr == 0) return error.DSparkNoBf16Weight;
--        if (rows >= 16 and rows < 128) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
-+        if (rows >= 16) if (x.gemm) |g| return g.run(x.s, .{ .ptr = w.ptr, .n = @intCast(w.n), .k = @intCast(w.k) }, in, rows, out, !out_bf16);
-         try ops.rowdot(x.ops_k, x.s, in, w.ptr, out, rows, w.n, w.k, out_bf16, false);
-     }
- 

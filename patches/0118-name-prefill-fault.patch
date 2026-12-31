@@ -1,7 +1,8 @@
 diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+index 5dc16a6..7818b2e 100644
 --- a/zig/src/cuda/cublaslt.zig
 +++ b/zig/src/cuda/cublaslt.zig
-@@ -131,7 +131,7 @@
+@@ -131,7 +131,7 @@ pub const Library = struct {
  /// returns CUBLAS_STATUS_INTERNAL_ERROR, and the fault sticks: the next launch is
  /// CUDA_ERROR_ILLEGAL_ADDRESS and the context is gone. One K order (split-K of 1, no
  /// reduction) is the same product and stays inside the workspace we handed it.
@@ -10,7 +11,7 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
      var found: [32]Heuristic = undefined;
      var count: c_int = 0;
      try lt.check(lt.api.cublasLtMatmulAlgoGetHeuristic(handle, desc, a, b, c, c, pref, @intCast(found.len), &found, &count), "cublasLtMatmulAlgoGetHeuristic");
-@@ -153,7 +153,7 @@
+@@ -153,7 +153,7 @@ fn chooseAlgo(lt: *const Library, handle: Handle, desc: MatmulDesc, a: Layout, b
      };
      if (one != null and fallback != null and one.? != fallback.? and note.shown < 4) {
          note.shown += 1;
@@ -19,7 +20,7 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
      }
      return .{ .algo = found[at].algo, .workspace = found[at].workspace_size };
  }
-@@ -213,7 +213,7 @@
+@@ -213,7 +213,7 @@ pub const Linear = struct {
          errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
          const limit: u64 = workspace_limit;
          try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
@@ -28,7 +29,7 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
          self.algo = chosen.algo;
          self.workspace_need = chosen.workspace;
          self.epilogue = .none;
-@@ -249,7 +249,7 @@
+@@ -249,7 +249,7 @@ pub const Linear = struct {
          errdefer _ = lt.api.cublasLtMatmulPreferenceDestroy(self.pref);
          const limit: u64 = workspace_limit;
          try lt.check(lt.api.cublasLtMatmulPreferenceSetAttribute(self.pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
@@ -37,7 +38,7 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
          self.algo = chosen.algo;
          self.workspace_need = chosen.workspace;
          self.epilogue = .none;
-@@ -359,7 +359,7 @@
+@@ -359,7 +359,7 @@ pub const Gemm = struct {
          defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
          const limit: u64 = workspace_limit;
          try lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
@@ -47,9 +48,10 @@ diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
          g.workspace_need = chosen.workspace;
          return g;
 diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index a708d94..fd4731a 100644
 --- a/zig/src/families/inkling2/dspark.zig
 +++ b/zig/src/families/inkling2/dspark.zig
-@@ -1147,7 +1147,7 @@
+@@ -1160,7 +1160,7 @@ pub const Drafter = struct {
              return;
          }
          if (w.ptr == 0) return error.DSparkNoBf16Weight;
@@ -59,9 +61,10 @@ diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/ds
      }
  
 diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 90151d8..5d1b7e7 100644
 --- a/zig/src/families/inkling2/engine.zig
 +++ b/zig/src/families/inkling2/engine.zig
-@@ -548,7 +548,14 @@
+@@ -567,7 +567,14 @@ pub const Engine = struct {
              if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
              if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
              e.gen += 1;

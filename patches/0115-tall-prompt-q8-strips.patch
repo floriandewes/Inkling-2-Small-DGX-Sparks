@@ -1,7 +1,8 @@
 diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 7ae6806..a084e60 100644
 --- a/zig/src/families/inkling2/forward.zig
 +++ b/zig/src/families/inkling2/forward.zig
-@@ -1121,7 +1121,7 @@
+@@ -1179,7 +1179,7 @@ pub const Forward = struct {
                  try de.decode(s, ew, x, .bf16, rows, y, dt);
              },
              .bf16 => |bw| {
@@ -10,7 +11,7 @@ diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/f
                  if (w8) |q| if (dt != .f16 and (rows <= ops.fp8_rows_max or f.decode)) {
                      // a decode call's rows in launches of at most 16: each row's sums are the same at any count
                      const ob: usize = if (dt == .bf16) 2 else 4;
-@@ -1136,11 +1136,12 @@
+@@ -1194,11 +1194,12 @@ pub const Forward = struct {
              },
              .q8 => |q| {
                  if (dt == .f16) return error.Inkling2Fp8Rows;

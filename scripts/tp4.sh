@@ -306,7 +306,7 @@ tp4_pin_volume() {
   state=$(wssh_n "$i" docker inspect -f '{{.State.Running}}' "$pin" 2>/dev/null || true)
   [[ "$state" != true ]] || return 0
   [[ -z "$state" ]] || wssh_n "$i" docker rm -f "$pin" >/dev/null 2>&1 || true
-  wssh_n "$i" docker run -d --name "$pin" --label tf.recipe=inkling2-small-pin --restart unless-stopped --network none \
+  wssh_n "$i" docker run -d --name "$pin" --label tf.recipe=inkling2-small-pin --restart no --network none \
     --memory 64m -v "$vol:/w:ro" --entrypoint /usr/bin/sleep "$IMAGE" infinity >/dev/null \
     || { warn "Could not start $pin on $(whost "$i"); checkpoint digest cache may miss across restarts."; return 0; }
   log "Rank $i ($(whost "$i")): $pin pins $vol (stable st_dev for digest cache)"

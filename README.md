@@ -195,6 +195,14 @@ All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.
 - **[ZReich](https://github.com/ZReich)** — opt-in FREE-RIDE-MOE singleton-tail expert pruning (patch `0092`) and Patch `0063` DSpark Q4 FP32 `reduced()` OOB fix (patch `0093`).
 - **[volfco](https://github.com/volfco)** — DSpark depth-policy improvements: plain-wait, shared zero-grant probe, and shared unlatch (patches `0107`–`0109`).
 
+### Fork additions
+
+This checkout keeps the upstream series through `0109` and then applies the fork's own patches as `0110`–`0123` (renumbered so they no longer collide with upstream `0090`–`0094`):
+
+- **Patches `0110`, `0123`**: in-process rank park (`POST /admin/park` / `unpark`) and unauthenticated `GET /metrics` + `GET /v1/metrics` gauges `tensorfold:parked` and `tensorfold:resident_mask`.
+- **Patches `0111`–`0122`**: long-prefill CUDA-context fixes (one-K cuBLASLt order, tiled prompt GEMMs, 16-row prefills, parked-boot tap buffer, DSpark encode-graph embed rebind).
+- A pre-sharded `.tfrank` loader is **not** in this series yet (Inkling's EXL3 / FP8 / ModelOpt weight graph still loads from safetensors on boot and unpark).
+
 ### Upstream Projects & Acknowledgements
 
 This recipe stands on the shoulders of many outstanding open-source projects and contributors:
@@ -212,6 +220,6 @@ This recipe stands on the shoulders of many outstanding open-source projects and
 
 ## License
 
-This repository (scripts, patches `0001`–`0089`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**.
+This repository (scripts, patches `0001`–`0123`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**.
 
 Third-party components built into the container image or adapted in patches (including TensorFold, gr8, XGrammar, DLPack, Zig, libjpeg-turbo, libwebp, and NVIDIA NGC/CUDA components) remain subject to their respective licenses, copies of which are preserved under `/opt/tensorfold/share/doc/tensorfold/` inside the built image. Model weights are governed by their respective Hugging Face model card licenses.
